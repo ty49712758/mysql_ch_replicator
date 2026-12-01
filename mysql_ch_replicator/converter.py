@@ -636,44 +636,6 @@ class MysqlToClickhouseConverter:
         if mysql_type == 'multipolygon':
             return 'Array(Array(Tuple(x Float32, y Float32)))'
 
-        # Correctly handle numeric types
-        if mysql_type.startswith('numeric'):
-            # Determine if parameters are specified via parentheses:
-            if '(' in mysql_type and ')' in mysql_type:
-                # Expecting a type definition like "numeric(precision, scale)"
-                pattern = r"numeric\((\d+)\s*,\s*(\d+)\)"
-                match = re.search(pattern, mysql_type)
-                if not match:
-                    raise ValueError(f"Invalid numeric type definition: {mysql_type}")
-
-                precision = int(match.group(1))
-                scale = int(match.group(2))
-            else:
-                # If no parentheses are provided, assume defaults.
-                precision = 10  # or other default as defined by your standards
-                scale = 0
-
-            # If no fractional part, consider mapping to integer type (if desired)
-            if scale == 0:
-                if is_unsigned:
-                    if precision <= 9:
-                        return "UInt32"
-                    elif precision <= 18:
-                        return "UInt64"
-                    else:
-                        # For very large precisions, fallback to Decimal
-                        return f"Decimal({precision}, {scale})"
-                else:
-                    if precision <= 9:
-                        return "Int32"
-                    elif precision <= 18:
-                        return "Int64"
-                    else:
-                        return f"Decimal({precision}, {scale})"
-            else:
-                # For types with a defined fractional part, use a Decimal mapping.
-                return f"Decimal({precision}, {scale})"
-
         if mysql_type == 'int':
             if is_unsigned:
                 return 'UInt32'
@@ -694,8 +656,8 @@ class MysqlToClickhouseConverter:
             return 'Float32'
         if mysql_type == 'date':
             return 'Date32'
-        if mysql_type == 'bit(1)':
-            return 'Bool'
+        if mysql_type.startswith('bit'):
+            return 'UInt64'
         if mysql_type == 'bool':
             return 'Int8'
         if 'smallint' in mysql_type:
@@ -736,8 +698,24 @@ class MysqlToClickhouseConverter:
             return 'String'
         if 'json' in mysql_type:
             return 'String'
-        if 'decimal' in mysql_type:
-            return 'Float64'
+        # DECIMAL, DEC, FIXED and NUMERIC are synonyms in MySQL, so they share a
+        # single parsing/mapping path. Aligned with MaterializedMySQL, all of them
+        # are mapped to ClickHouse Decimal(p, s).
+        if (
+            mysql_type.startswith('decimal')
+            or mysql_type.startswith('dec')
+            or mysql_type.startswith('fixed')
+            or mysql_type.startswith('numeric')
+        ):
+            decimal_match = re.match(
+                r'^(?:decimal|dec|fixed|numeric)\s*(?:\(\s*(\d+)\s*(?:,\s*(\d+)\s*)?\))?$',
+                mysql_type,
+            )
+            if not decimal_match:
+                raise ValueError(f'Invalid decimal type definition: {mysql_type}')
+            precision = int(decimal_match.group(1)) if decimal_match.group(1) else 10
+            scale = int(decimal_match.group(2)) if decimal_match.group(2) else 0
+            return f'Decimal({precision}, {scale})'
         if 'float' in mysql_type:
             return 'Float32'
         if 'double' in mysql_type:
@@ -896,6 +874,17 @@ class MysqlToClickhouseConverter:
                     clickhouse_field_value = 1901
                 elif clickhouse_field_value > 2155:
                     clickhouse_field_value = 2155
+
+            # Handle MySQL BIT type: convert the binlog bit-string (e.g. '101')
+            # or the raw bytes returned during initial replication to an integer
+            # so that it can be stored in a UInt64 column.
+            if mysql_field_type.startswith('bit') and clickhouse_field_value is not None:
+                if isinstance(clickhouse_field_value, (bytes, bytearray)):
+                    clickhouse_field_value = int.from_bytes(clickhouse_field_value, 'big')
+                elif isinstance(clickhouse_field_value, str):
+                    clickhouse_field_value = int(clickhouse_field_value, 2)
+                else:
+                    clickhouse_field_value = int(clickhouse_field_value)
 
             if clickhouse_field_value is not None:
                 if 'UUID' in clickhouse_field_type:
@@ -1301,7 +1290,7 @@ class MysqlToClickhouseConverter:
             return '0'
         if ch_type_lower in ['float32', 'float64']:
             return '0.0'
-        if ch_type_lower == 'decimal':
+        if ch_type_lower.startswith('decimal'):
             return '0'
             
         # Handle string types
@@ -1360,7 +1349,7 @@ class MysqlToClickhouseConverter:
             return 0
         if ch_type_lower in ['float32', 'float64']:
             return 0.0
-        if ch_type_lower == 'decimal':
+        if ch_type_lower.startswith('decimal'):
             return 0
             
         # Handle string types

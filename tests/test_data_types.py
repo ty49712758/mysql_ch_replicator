@@ -237,22 +237,22 @@ CREATE TABLE `{TEST_TABLE_NAME}` (
     )
 
     assert_wait(lambda: len(ch.select(TEST_TABLE_NAME)) == 2)
-    assert_wait(lambda: len(ch.select(TEST_TABLE_NAME, 'test1=True')) == 1)
+    assert_wait(lambda: len(ch.select(TEST_TABLE_NAME, 'test1=1')) == 1)
 
-    assert ch.select(TEST_TABLE_NAME, 'test1=True')[0]['test2']['x'] == 15.0
-    assert ch.select(TEST_TABLE_NAME, 'test1=True')[0]['test7'] == 'point'
-    assert ch.select(TEST_TABLE_NAME, 'test1=False')[0]['test2']['y'] == 20.0
-    assert ch.select(TEST_TABLE_NAME, 'test1=False')[0]['test7'] == 'def'
-    assert ch.select(TEST_TABLE_NAME, 'test1=False')[0]['test3'] == 'azaza\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00'
+    assert ch.select(TEST_TABLE_NAME, 'test1=1')[0]['test2']['x'] == 15.0
+    assert ch.select(TEST_TABLE_NAME, 'test1=1')[0]['test7'] == 'point'
+    assert ch.select(TEST_TABLE_NAME, 'test1=0')[0]['test2']['y'] == 20.0
+    assert ch.select(TEST_TABLE_NAME, 'test1=0')[0]['test7'] == 'def'
+    assert ch.select(TEST_TABLE_NAME, 'test1=0')[0]['test3'] == 'azaza\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00'
 
-    assert ch.select(TEST_TABLE_NAME, 'test1=True')[0]['test4'] == '2,4,5'
-    assert ch.select(TEST_TABLE_NAME, 'test1=False')[0]['test4'] == '1,3,5'
+    assert ch.select(TEST_TABLE_NAME, 'test1=1')[0]['test4'] == '2,4,5'
+    assert ch.select(TEST_TABLE_NAME, 'test1=0')[0]['test4'] == '1,3,5'
 
-    value = ch.select(TEST_TABLE_NAME, 'test1=True')[0]['test5']
+    value = ch.select(TEST_TABLE_NAME, 'test1=1')[0]['test5']
     assert isinstance(value, datetime.datetime)
     assert value.replace(tzinfo=None) == datetime.datetime(2023, 8, 15, 14, 40, 0)
 
-    assert ch.select(TEST_TABLE_NAME, 'test1=True')[0]['test6'] == uuid.UUID('110e6103-e39b-51d4-a716-826755413099')
+    assert ch.select(TEST_TABLE_NAME, 'test1=1')[0]['test6'] == uuid.UUID('110e6103-e39b-51d4-a716-826755413099')
 
     mysql.execute(
         f"INSERT INTO `{TEST_TABLE_NAME}` (test1, test2) VALUES "
