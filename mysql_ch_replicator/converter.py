@@ -694,12 +694,10 @@ class MysqlToClickhouseConverter:
             return 'Float32'
         if mysql_type == 'date':
             return 'Date32'
-        if mysql_type == 'tinyint(1)':
-            return 'Bool'
         if mysql_type == 'bit(1)':
             return 'Bool'
         if mysql_type == 'bool':
-            return 'Bool'
+            return 'Int8'
         if 'smallint' in mysql_type:
             if is_unsigned:
                 return 'UInt16'
