@@ -72,6 +72,13 @@ def comment_clause(comment: str) -> str:
     return f" COMMENT '{escape_clickhouse_string(comment)}'"
 
 
+def default_clause(default: str) -> str:
+    """Render a ClickHouse DEFAULT clause, if the field has a default value."""
+    if not default:
+        return ''
+    return f' DEFAULT {default}'
+
+
 def modify_comment_clause(comment: str) -> str:
     """
     Render the COMMENT clause of `ALTER TABLE ... MODIFY/CHANGE COLUMN`.
@@ -342,7 +349,7 @@ class ClickhouseApi:
             raise Exception(f'missing primary key for {structure.table_name}')
 
         fields = [
-            f'    `{field.name}` {field.field_type}{comment_clause(field.comment)}'
+            f'    `{field.name}` {field.field_type}{default_clause(field.default)}{comment_clause(field.comment)}'
             for field in structure.fields
         ]
         fields = ',\n'.join(fields)

@@ -9,6 +9,7 @@ class TableField:
     parameters: str = ''
     additional_data: Any = None
     comment: str = ''
+    default: str = ''
 
 @dataclass
 class TableStructure:

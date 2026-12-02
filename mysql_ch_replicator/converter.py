@@ -15,7 +15,7 @@ from .enum import (
     extract_enum_or_set_values
 )
 from .mysql_api import MySQLApi
-from .clickhouse_api import comment_clause, modify_comment_clause
+from .clickhouse_api import comment_clause, modify_comment_clause, escape_clickhouse_string, default_clause
 
 
 CHARSET_MYSQL_TO_PYTHON = {
@@ -415,6 +415,155 @@ def unescape_mysql_string(value: str) -> str:
     return ''.join(result)
 
 
+MYSQL_INTEGER_RE = re.compile(r'^[+-]?\d+$')
+MYSQL_NUMBER_RE = re.compile(r'^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$')
+
+CH_INTEGER_TYPES = {
+    'int8', 'int16', 'int32', 'int64', 'int128', 'int256',
+    'uint8', 'uint16', 'uint32', 'uint64', 'uint128', 'uint256',
+}
+CH_FLOAT_TYPES = {'float32', 'float64'}
+
+
+def _tokenize_default_parameters(text: str) -> list:
+    """Split a column parameter string into tokens, keeping quoted literals,
+    backtick identifiers and parenthesised groups as single tokens."""
+    tokens = []
+    i = 0
+    length = len(text)
+    while i < length:
+        char = text[i]
+        if char.isspace():
+            i += 1
+            continue
+        if char in ("'", '"'):
+            quote = char
+            j = i + 1
+            while j < length:
+                current = text[j]
+                if current == '\\':
+                    j += 2
+                    continue
+                if current == quote:
+                    if j + 1 < length and text[j + 1] == quote:
+                        j += 2
+                        continue
+                    j += 1
+                    break
+                j += 1
+            tokens.append(text[i:j])
+            i = j
+            continue
+        if char == '`':
+            j = i + 1
+            while j < length and text[j] != '`':
+                j += 1
+            tokens.append(text[i:j + 1])
+            i = j + 1
+            continue
+        if char == '(':
+            depth = 0
+            j = i
+            while j < length:
+                current = text[j]
+                if current == '(':
+                    depth += 1
+                elif current == ')':
+                    depth -= 1
+                    if depth == 0:
+                        j += 1
+                        break
+                j += 1
+            tokens.append(text[i:j])
+            i = j
+            continue
+        j = i
+        while j < length and not text[j].isspace() and text[j] not in ("'", '"', '`', '(', ')'):
+            j += 1
+        if j == i:
+            j += 1
+        tokens.append(text[i:j])
+        i = j
+    return tokens
+
+
+def _normalize_mysql_number(value: str, ch_type_lower: str) -> str:
+    """Validate a numeric MySQL default against the target ClickHouse type.
+
+    Returns the numeric literal to use as the ClickHouse default, or '' when
+    the value does not fit the target numeric type.
+    """
+    value = value.strip()
+    if ch_type_lower in CH_INTEGER_TYPES:
+        if MYSQL_INTEGER_RE.match(value):
+            return value
+        return ''
+    if ch_type_lower in CH_FLOAT_TYPES or ch_type_lower.startswith('decimal('):
+        if MYSQL_NUMBER_RE.match(value):
+            return value
+        return ''
+    return ''
+
+
+def parse_mysql_default(field_parameters: str, clickhouse_type: str) -> str:
+    """Extract a supported MySQL literal DEFAULT and render it for ClickHouse.
+
+    Only literal constants are supported (integers, decimals and string
+    literals). Expressions such as CURRENT_TIMESTAMP are deliberately ignored
+    because they would make the two sides diverge.
+
+    Returns the ClickHouse default expression (without the leading DEFAULT
+    keyword), or '' when there is no default or it is not supported.
+    """
+    tokens = _tokenize_default_parameters(field_parameters)
+    default_token = None
+    for idx, token in enumerate(tokens):
+        if token.lower() == 'default' and idx + 1 < len(tokens):
+            default_token = tokens[idx + 1]
+            break
+    if default_token is None:
+        return ''
+
+    ch_type = clickhouse_type.strip()
+    if ch_type.startswith('Nullable(') and ch_type.endswith(')'):
+        ch_type = ch_type[len('Nullable('):-1].strip()
+    ch_type_lower = ch_type.lower()
+
+    is_numeric = (
+        ch_type_lower in CH_INTEGER_TYPES
+        or ch_type_lower in CH_FLOAT_TYPES
+        or ch_type_lower.startswith('decimal(')
+    )
+    is_string = ch_type_lower == 'string' or ch_type_lower.startswith('fixedstring(')
+    is_enum = ch_type_lower.startswith('enum')
+
+    # String literal default.
+    if default_token[0] in ("'", '"'):
+        value = unescape_mysql_string(default_token[1:-1])
+        if is_string or is_enum:
+            if is_enum:
+                # convert_type lowercases ClickHouse enum value names.
+                value = value.lower()
+            return f"'{escape_clickhouse_string(value)}'"
+        if is_numeric:
+            return _normalize_mysql_number(value, ch_type_lower)
+        return ''
+
+    # NULL is the implicit default of a Nullable column, so it needs no clause.
+    if default_token.lower() == 'null':
+        return ''
+
+    # Bare numeric literal.
+    if MYSQL_NUMBER_RE.match(default_token):
+        if is_numeric:
+            return _normalize_mysql_number(default_token, ch_type_lower)
+        if is_string:
+            return f"'{escape_clickhouse_string(default_token)}'"
+        return ''
+
+    return ''
+
+
 def _is_identifier_char(char: str) -> bool:
     return char.isalnum() or char in '_$'
 
@@ -782,6 +931,7 @@ class MysqlToClickhouseConverter:
                 name=field.name,
                 field_type=clickhouse_field_type,
                 comment=field.comment,
+                default=parse_mysql_default(field.parameters, clickhouse_field_type),
             ))
         clickhouse_structure.primary_keys = mysql_structure.primary_keys
         clickhouse_structure.comment = mysql_structure.comment
@@ -1148,6 +1298,7 @@ class MysqlToClickhouseConverter:
         column_type_mysql_parameters = self._strip_comments(' '.join(tokens[2:]))
 
         column_type_ch = self.convert_field_type(column_type_mysql, column_type_mysql_parameters)
+        column_default = parse_mysql_default(column_type_mysql_parameters, column_type_ch)
 
         # update table structure
         if self.db_replicator:
@@ -1171,7 +1322,7 @@ class MysqlToClickhouseConverter:
 
                 if ch_field_missing:
                     ch_table_structure.add_field_first(
-                        TableField(name=column_name, field_type=column_type_ch, comment=comment)
+                        TableField(name=column_name, field_type=column_type_ch, comment=comment, default=column_default)
                     )
             else:
                 if column_after is None:
@@ -1185,7 +1336,7 @@ class MysqlToClickhouseConverter:
 
                 if ch_field_missing:
                     ch_table_structure.add_field_after(
-                        TableField(name=column_name, field_type=column_type_ch, comment=comment),
+                        TableField(name=column_name, field_type=column_type_ch, comment=comment, default=column_default),
                         column_after,
                     )
 
@@ -1193,7 +1344,7 @@ class MysqlToClickhouseConverter:
         on_cluster = self.db_replicator.clickhouse_api.get_on_cluster_clause() if self.db_replicator else ''
         query = (
             f'ALTER TABLE `{db_name}`.`{target_table_name}` {on_cluster} '
-            f'ADD COLUMN IF NOT EXISTS `{column_name}` {column_type_ch}{comment_clause(comment)}'
+            f'ADD COLUMN IF NOT EXISTS `{column_name}` {column_type_ch}{default_clause(column_default)}{comment_clause(comment)}'
         )
         if column_first:
             query += ' FIRST'
@@ -1238,6 +1389,7 @@ class MysqlToClickhouseConverter:
         column_type_mysql_parameters = self._strip_comments(' '.join(tokens[2:]))
 
         column_type_ch = self.convert_field_type(column_type_mysql, column_type_mysql_parameters)
+        column_default = parse_mysql_default(column_type_mysql_parameters, column_type_ch)
 
         # update table structure
         if self.db_replicator:
@@ -1250,14 +1402,15 @@ class MysqlToClickhouseConverter:
             )
 
             ch_table_structure.update_field(
-                TableField(name=column_name, field_type=column_type_ch, comment=comment),
+                TableField(name=column_name, field_type=column_type_ch, comment=comment, default=column_default),
             )
 
         target_table_name = self.db_replicator.get_target_table_name(table_name) if self.db_replicator else table_name
         on_cluster = self.db_replicator.clickhouse_api.get_on_cluster_clause() if self.db_replicator else ''
-        # Check if we're converting from nullable to non-nullable
-        default_clause = ''
-        if self.db_replicator and 'not null' in column_type_mysql_parameters.lower():
+        # Prefer the MySQL literal DEFAULT when one is present, otherwise fall
+        # back to a synthetic value when converting nullable -> non-nullable.
+        default_clause_str = default_clause(column_default)
+        if self.db_replicator and not default_clause_str and 'not null' in column_type_mysql_parameters.lower():
             # When converting to NOT NULL in MySQL, we need to add DEFAULT in ClickHouse
             # because ClickHouse requires DEFAULT when converting from nullable to non-nullable
             current_field = ch_table_structure.get_field(column_name)
@@ -1270,11 +1423,11 @@ class MysqlToClickhouseConverter:
                     inner_type = field_type[9:-1]
                 else:
                     inner_type = field_type
-                default_clause = f' DEFAULT {self.__get_default_value_for_type(inner_type)}'
+                default_clause_str = f' DEFAULT {self.__get_default_value_for_type(inner_type)}'
         
         query = (
             f'ALTER TABLE `{db_name}`.`{target_table_name}` {on_cluster} '
-            f'MODIFY COLUMN `{column_name}` {column_type_ch}{default_clause}{modify_comment_clause(comment)}'
+            f'MODIFY COLUMN `{column_name}` {column_type_ch}{default_clause_str}{modify_comment_clause(comment)}'
         )
         if self.db_replicator:
             self.db_replicator.clickhouse_api.execute_ddl_command(query)
@@ -1407,6 +1560,7 @@ class MysqlToClickhouseConverter:
         column_type_mysql_parameters = self._strip_comments(' '.join(tokens[3:]))
 
         column_type_ch = self.convert_field_type(column_type_mysql, column_type_mysql_parameters)
+        column_default = parse_mysql_default(column_type_mysql_parameters, column_type_ch)
 
         # update table structure
         if self.db_replicator:
@@ -1419,21 +1573,24 @@ class MysqlToClickhouseConverter:
             target_table_name = self.db_replicator.get_target_table_name(table_name)
             on_cluster = self.db_replicator.clickhouse_api.get_on_cluster_clause()
 
-            # CHANGE COLUMN redefines the column, so a comment-only change has to
-            # be pushed through even when the type is unchanged.
-            if current_column_type_ch != column_type_ch or current_field.comment != comment:
+            # CHANGE COLUMN redefines the column, so a comment-only or
+            # default-only change has to be pushed through even when the type
+            # is unchanged.
+            if (current_column_type_ch != column_type_ch
+                    or current_field.comment != comment
+                    or current_field.default != column_default):
 
                 mysql_table_structure.update_field(
                     TableField(name=column_name, field_type=column_type_mysql, comment=comment),
                 )
 
                 ch_table_structure.update_field(
-                    TableField(name=column_name, field_type=column_type_ch, comment=comment),
+                    TableField(name=column_name, field_type=column_type_ch, comment=comment, default=column_default),
                 )
 
                 query = (
                     f'ALTER TABLE `{db_name}`.`{target_table_name}` {on_cluster} '
-                    f'MODIFY COLUMN {column_name} {column_type_ch}{modify_comment_clause(comment)}'
+                    f'MODIFY COLUMN {column_name} {column_type_ch}{default_clause(column_default)}{modify_comment_clause(comment)}'
                 )
                 self.db_replicator.clickhouse_api.execute_ddl_command(query)
 
