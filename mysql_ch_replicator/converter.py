@@ -15,7 +15,14 @@ from .enum import (
     extract_enum_or_set_values
 )
 from .mysql_api import MySQLApi
-from .clickhouse_api import comment_clause, modify_comment_clause, escape_clickhouse_string, default_clause
+from .clickhouse_api import (
+    comment_clause, modify_comment_clause, escape_clickhouse_string, default_clause,
+    DEFAULT_REMOVAL_ALREADY_APPLIED_ERRORS,
+)
+
+from logging import getLogger
+
+logger = getLogger(__name__)
 
 
 CHARSET_MYSQL_TO_PYTHON = {
@@ -528,8 +535,10 @@ def _current_timestamp_precision(tokens, token_idx):
 def _render_current_timestamp_default(ch_type_lower: str, precision) -> str:
     """Render the ClickHouse default for a MySQL CURRENT_TIMESTAMP default.
 
-    DateTime columns map to now(); DateTime64 columns map to now64() (or
-    now64(n) when a fractional precision is known). Returns '' for other types.
+    DateTime columns map to now(); DateTime64 columns map to now64(n) using
+    the column scale. A bare DateTime64 (no explicit scale) is parsed by
+    ClickHouse as DateTime64(3), so it maps to now64(3) to match.
+    Returns '' for other types.
     """
     if ch_type_lower.startswith('datetime64'):
         scale = precision
@@ -539,7 +548,8 @@ def _render_current_timestamp_default(ch_type_lower: str, precision) -> str:
                 scale = column_scale.group(1)
         if scale is not None:
             return f'now64({scale})'
-        return 'now64()'
+        # Bare DateTime64: ClickHouse's parser defaults the scale to 3.
+        return 'now64(3)'
     if ch_type_lower == 'datetime':
         return 'now()'
     return ''
@@ -612,6 +622,33 @@ def parse_mysql_default(field_parameters: str, clickhouse_type: str) -> str:
         return ''
 
     return ''
+
+
+def _replace_default_in_parameters(parameters: str, new_default) -> str:
+    """Replace the DEFAULT clause of a MySQL column parameter string.
+
+    `new_default` is the raw MySQL token(s) of the new default (e.g. "99",
+    "'abc'" or "CURRENT_TIMESTAMP"), or None to remove the DEFAULT clause
+    (ALTER ... DROP DEFAULT). Everything else (NOT NULL, ON UPDATE ..., ...)
+    is preserved as-is. The DEFAULT value is always a single token because
+    `_tokenize_default_parameters` keeps quoted literals and parenthesised
+    groups intact.
+    """
+    tokens = _tokenize_default_parameters(parameters)
+    result = []
+    skip_next = False
+    for idx, token in enumerate(tokens):
+        if skip_next:
+            skip_next = False
+            continue
+        if token.lower() == 'default':
+            if idx + 1 < len(tokens):
+                skip_next = True
+            continue
+        result.append(token)
+    if new_default:
+        result.extend(['DEFAULT', new_default])
+    return ' '.join(result)
 
 
 def _is_identifier_char(char: str) -> bool:
@@ -1234,6 +1271,8 @@ class MysqlToClickhouseConverter:
                 continue
 
             if op_name == 'alter':
+                # ALTER [COLUMN] col SET DEFAULT v / DROP DEFAULT
+                self.__convert_alter_table_alter_column(db_name, table_name, tokens)
                 continue
 
             if op_name == 'auto_increment':
@@ -1427,6 +1466,98 @@ class MysqlToClickhouseConverter:
         query = f'ALTER TABLE `{db_name}`.`{target_table_name}` {on_cluster} DROP COLUMN IF EXISTS {column_name}'
         if self.db_replicator:
             self.db_replicator.clickhouse_api.execute_ddl_command(query)
+
+    def __convert_alter_table_alter_column(self, db_name, table_name, tokens):
+        """Handle `ALTER [COLUMN] col SET DEFAULT v / DROP DEFAULT`.
+
+        MySQL's ALTER COLUMN only changes the column default (no type change),
+        so the existing ClickHouse column type is kept and only the DEFAULT
+        clause is replaced. Any other ALTER COLUMN form (e.g. ALTER INDEX
+        VISIBLE) has no ClickHouse equivalent and stays ignored.
+        """
+        tokens = list(tokens)
+        if tokens and tokens[0].lower() == 'column':
+            tokens = tokens[1:]
+
+        if len(tokens) < 3:
+            return
+        sub_op = ' '.join(tokens[1:3]).lower()
+        if sub_op == 'set default':
+            raw_default = ' '.join(tokens[3:]).strip()
+        elif sub_op == 'drop default':
+            raw_default = None
+        else:
+            return
+
+        if not self.db_replicator:
+            return
+
+        table_structure = self.db_replicator.state.tables_structure.get(table_name)
+        if not table_structure:
+            return
+        mysql_table_structure: TableStructure = table_structure[0]
+        ch_table_structure: TableStructure = table_structure[1]
+        column_name = strip_sql_name(tokens[0])
+        mysql_field = mysql_table_structure.get_field(column_name)
+        ch_field = ch_table_structure.get_field(column_name)
+        if mysql_field is None or ch_field is None:
+            logger.warning(
+                f'ignoring ALTER COLUMN SET/DROP DEFAULT for unknown column {table_name}.{column_name}')
+            return
+
+        # SET DEFAULT NULL means "implicit default" (NULL for a nullable
+        # column), which a ClickHouse MODIFY without a DEFAULT clause gives.
+        if raw_default is not None and raw_default.lower() != 'null':
+            column_default = parse_mysql_default('DEFAULT ' + raw_default, ch_field.field_type)
+            if not column_default:
+                logger.warning(
+                    f'cannot mirror MySQL default "{raw_default}" for column {table_name}.{column_name}: '
+                    f'only literal constants and CURRENT_TIMESTAMP are supported, '
+                    f'ClickHouse default left unchanged')
+                return
+        else:
+            column_default = ''
+
+        target_table_name = self.db_replicator.get_target_table_name(table_name)
+        on_cluster = self.db_replicator.clickhouse_api.get_on_cluster_clause()
+        # ClickHouse keeps the existing default when MODIFY COLUMN omits the
+        # DEFAULT clause, so a cleared default must be stated explicitly with
+        # REMOVE DEFAULT. REMOVE DEFAULT cannot be combined with the COMMENT
+        # clause and errors when no default exists (tolerated on replay); the
+        # comment is left untouched, which matches MySQL's ALTER COLUMN.
+        if column_default:
+            column_change_clause = f' DEFAULT {column_default}{modify_comment_clause(ch_field.comment)}'
+        elif ch_field.default:
+            column_change_clause = ' REMOVE DEFAULT'
+        else:
+            column_change_clause = modify_comment_clause(ch_field.comment)
+        query = (
+            f'ALTER TABLE `{db_name}`.`{target_table_name}` {on_cluster} '
+            f'MODIFY COLUMN `{column_name}` {ch_field.field_type}{column_change_clause}'
+        )
+        if column_default:
+            self.db_replicator.clickhouse_api.execute_ddl_command(query)
+        else:
+            self.db_replicator.clickhouse_api.execute_ddl_command(
+                query, tolerated_errors=DEFAULT_REMOVAL_ALREADY_APPLIED_ERRORS,
+            )
+
+        mysql_table_structure.update_field(
+            TableField(
+                name=column_name,
+                field_type=mysql_field.field_type,
+                parameters=_replace_default_in_parameters(mysql_field.parameters, raw_default),
+                comment=mysql_field.comment,
+            ),
+        )
+        ch_table_structure.update_field(
+            TableField(
+                name=column_name,
+                field_type=ch_field.field_type,
+                comment=ch_field.comment,
+                default=column_default,
+            ),
+        )
 
     def __convert_alter_table_modify_column(self, db_name, table_name, tokens, comment=''):
         if len(tokens) < 2:

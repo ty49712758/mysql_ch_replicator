@@ -28,14 +28,14 @@ def test_supported_literal_defaults(parameters, ch_type, expected):
 
 @pytest.mark.parametrize('parameters,ch_type,expected', [
     ("DEFAULT CURRENT_TIMESTAMP", "DateTime", "now()"),
-    ("DEFAULT CURRENT_TIMESTAMP", "DateTime64", "now64()"),
+    ("DEFAULT CURRENT_TIMESTAMP", "DateTime64", "now64(3)"),
     ("DEFAULT CURRENT_TIMESTAMP", "DateTime64(3)", "now64(3)"),
-    ("DEFAULT CURRENT_TIMESTAMP", "Nullable(DateTime64)", "now64()"),
+    ("DEFAULT CURRENT_TIMESTAMP", "Nullable(DateTime64)", "now64(3)"),
     ("DEFAULT CURRENT_TIMESTAMP(3)", "DateTime64", "now64(3)"),
     ("DEFAULT CURRENT_TIMESTAMP(6)", "DateTime64(6)", "now64(6)"),
     ("DEFAULT CURRENT_TIMESTAMP(3)", "Nullable(DateTime64)", "now64(3)"),
     ("DEFAULT CURRENT_TIMESTAMP(3)", "DateTime", "now()"),
-    ("DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP", "DateTime64", "now64()"),
+    ("DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP", "DateTime64", "now64(3)"),
     ("DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3)", "DateTime64", "now64(3)"),
 ])
 def test_current_timestamp_defaults(parameters, ch_type, expected):
@@ -99,7 +99,7 @@ def test_create_table_carries_literal_defaults():
     ddl = api.captured[0]
     assert '`age` Int32 DEFAULT 18' in ddl
     assert "`name` String DEFAULT 'nobody'" in ddl
-    assert '`ts` Nullable(DateTime64) DEFAULT now64()' in ddl
+    assert '`ts` Nullable(DateTime64) DEFAULT now64(3)' in ddl
 
 
 # --- ALTER TABLE ----------------------------------------------------------------
@@ -126,7 +126,8 @@ class FakeClickhouseApi:
     def execute_command(self, query):
         self.queries.append(query)
 
-    execute_ddl_command = execute_command
+    def execute_ddl_command(self, query, tolerated_errors=None):
+        self.queries.append(query)
 
 
 class FakeState:
@@ -151,7 +152,16 @@ class FakeAlterDbReplicator:
 
 def build_structure(fields):
     structure = TableStructure(table_name='t')
-    structure.fields = [TableField(name=n, field_type=t, default=d) for n, t, d in fields]
+    # tuples are (name, type) / (name, type, parameters) / (name, type, parameters, default)
+    structure.fields = [
+        TableField(
+            name=f[0],
+            field_type=f[1],
+            parameters=f[2] if len(f) > 2 else '',
+            default=f[3] if len(f) > 3 else '',
+        )
+        for f in fields
+    ]
     structure.primary_keys = ['id']
     structure.preprocess()
     return structure
@@ -186,9 +196,9 @@ def test_alter_add_column_carries_current_timestamp_default():
     )
 
     assert replicator.clickhouse_api.queries == [
-        "ALTER TABLE `db`.`t`  ADD COLUMN IF NOT EXISTS `ts` Nullable(DateTime64) DEFAULT now64() AFTER id",
+        "ALTER TABLE `db`.`t`  ADD COLUMN IF NOT EXISTS `ts` Nullable(DateTime64) DEFAULT now64(3) AFTER id",
     ]
-    assert ch_structure.get_field('ts').default == 'now64()'
+    assert ch_structure.get_field('ts').default == 'now64(3)'
 
 
 def test_alter_add_column_carries_current_timestamp_precision():
@@ -235,3 +245,158 @@ def test_alter_change_column_carries_literal_default():
         "ALTER TABLE `db`.`t`  MODIFY COLUMN id Int64 DEFAULT 7 COMMENT ''",
     ]
     assert ch_structure.get_field('id').default == '7'
+
+
+# --- ALTER COLUMN SET/DROP DEFAULT ------------------------------------------------
+
+
+def test_alter_column_set_default_literal():
+    replicator, ch_structure = run_alter(
+        "ALTER TABLE `t` ALTER COLUMN `age` SET DEFAULT 99",
+        mysql_fields=[('id', 'bigint', ''), ('age', 'int(11)', 'DEFAULT NULL')],
+        ch_fields=[('id', 'Int64', ''), ('age', 'Nullable(Int32)', '')],
+    )
+
+    assert replicator.clickhouse_api.queries == [
+        "ALTER TABLE `db`.`t`  MODIFY COLUMN `age` Nullable(Int32) DEFAULT 99 COMMENT ''",
+    ]
+    assert ch_structure.get_field('age').default == '99'
+    mysql_structure, _ = replicator.state.tables_structure['t']
+    assert mysql_structure.get_field('age').parameters == 'DEFAULT 99'
+
+
+def test_alter_column_set_default_lowercase_without_column_keyword():
+    # DataGrip sends exactly this form (the case that was silently skipped)
+    replicator, ch_structure = run_alter(
+        'alter table `t` alter age set default 9',
+        mysql_fields=[('id', 'bigint', ''), ('age', 'int(11)', 'DEFAULT NULL')],
+        ch_fields=[('id', 'Int64', ''), ('age', 'Nullable(Int32)', '')],
+    )
+
+    assert replicator.clickhouse_api.queries == [
+        "ALTER TABLE `db`.`t`  MODIFY COLUMN `age` Nullable(Int32) DEFAULT 9 COMMENT ''",
+    ]
+    assert ch_structure.get_field('age').default == '9'
+
+
+def test_alter_column_set_default_string_keeps_not_null():
+    replicator, ch_structure = run_alter(
+        "ALTER TABLE `t` ALTER COLUMN `name` SET DEFAULT 'abc'",
+        mysql_fields=[('id', 'bigint', ''), ('name', 'varchar(20)', "NOT NULL DEFAULT 'old'")],
+        ch_fields=[('id', 'Int64', ''), ('name', 'String', '', "'old'")],
+    )
+
+    assert replicator.clickhouse_api.queries == [
+        "ALTER TABLE `db`.`t`  MODIFY COLUMN `name` String DEFAULT 'abc' COMMENT ''",
+    ]
+    assert ch_structure.get_field('name').default == "'abc'"
+    mysql_structure, _ = replicator.state.tables_structure['t']
+    assert mysql_structure.get_field('name').parameters == "NOT NULL DEFAULT 'abc'"
+
+
+def test_alter_column_set_default_current_timestamp():
+    replicator, ch_structure = run_alter(
+        "ALTER TABLE `t` ALTER COLUMN `ts` SET DEFAULT CURRENT_TIMESTAMP",
+        mysql_fields=[('id', 'bigint', ''), ('ts', 'datetime', '')],
+        ch_fields=[('id', 'Int64', ''), ('ts', 'Nullable(DateTime64)', '')],
+    )
+
+    assert replicator.clickhouse_api.queries == [
+        "ALTER TABLE `db`.`t`  MODIFY COLUMN `ts` Nullable(DateTime64) DEFAULT now64(3) COMMENT ''",
+    ]
+    assert ch_structure.get_field('ts').default == 'now64(3)'
+
+
+def test_alter_column_set_default_null_resets_to_implicit():
+    replicator, ch_structure = run_alter(
+        "ALTER TABLE `t` ALTER COLUMN `age` SET DEFAULT NULL",
+        mysql_fields=[('id', 'bigint', ''), ('age', 'int(11)', "DEFAULT '99'")],
+        ch_fields=[('id', 'Int64', ''), ('age', 'Nullable(Int32)', '', '99')],
+    )
+
+    # ClickHouse keeps the old default when MODIFY omits the DEFAULT clause,
+    # so the reset has to be stated explicitly with REMOVE DEFAULT
+    assert replicator.clickhouse_api.queries == [
+        "ALTER TABLE `db`.`t`  MODIFY COLUMN `age` Nullable(Int32) REMOVE DEFAULT",
+    ]
+    assert ch_structure.get_field('age').default == ''
+    mysql_structure, _ = replicator.state.tables_structure['t']
+    assert mysql_structure.get_field('age').parameters == 'DEFAULT NULL'
+
+
+def test_alter_column_drop_default():
+    replicator, ch_structure = run_alter(
+        "ALTER TABLE `t` ALTER COLUMN `age` DROP DEFAULT",
+        mysql_fields=[('id', 'bigint', ''), ('age', 'int(11)', "DEFAULT '99'")],
+        ch_fields=[('id', 'Int64', ''), ('age', 'Nullable(Int32)', '', '99')],
+    )
+
+    assert replicator.clickhouse_api.queries == [
+        "ALTER TABLE `db`.`t`  MODIFY COLUMN `age` Nullable(Int32) REMOVE DEFAULT",
+    ]
+    assert ch_structure.get_field('age').default == ''
+    mysql_structure, _ = replicator.state.tables_structure['t']
+    assert mysql_structure.get_field('age').parameters == ''
+
+
+def test_alter_column_drop_default_without_existing_default_is_plain_modify():
+    # no default tracked in the state: REMOVE DEFAULT would error in
+    # ClickHouse (BAD_ARGUMENTS), a plain MODIFY is a harmless no-op
+    replicator, ch_structure = run_alter(
+        "ALTER TABLE `t` ALTER COLUMN `age` DROP DEFAULT",
+        mysql_fields=[('id', 'bigint', ''), ('age', 'int(11)', 'DEFAULT NULL')],
+        ch_fields=[('id', 'Int64', ''), ('age', 'Nullable(Int32)', '')],
+    )
+
+    assert replicator.clickhouse_api.queries == [
+        "ALTER TABLE `db`.`t`  MODIFY COLUMN `age` Nullable(Int32) COMMENT ''",
+    ]
+    assert ch_structure.get_field('age').default == ''
+
+
+def test_alter_column_set_unsupported_expression_is_skipped_with_warning(caplog):
+    import logging
+
+    with caplog.at_level(logging.WARNING, logger='mysql_ch_replicator.converter'):
+        replicator, ch_structure = run_alter(
+            "ALTER TABLE `t` ALTER COLUMN `age` SET DEFAULT NOW()",
+            mysql_fields=[('id', 'bigint', ''), ('age', 'int(11)', 'DEFAULT NULL')],
+            ch_fields=[('id', 'Int64', ''), ('age', 'Nullable(Int32)', '')],
+        )
+
+    # no DDL issued, nothing silently rewritten: the previous default stays
+    assert replicator.clickhouse_api.queries == []
+    assert ch_structure.get_field('age').default == ''
+    assert 'cannot mirror MySQL default "NOW()"' in caplog.text
+
+
+def test_alter_column_index_visibility_still_ignored():
+    replicator, _ = run_alter("ALTER TABLE `t` ALTER INDEX `idx_id` VISIBLE")
+
+    assert replicator.clickhouse_api.queries == []
+
+
+def test_alter_column_mixed_set_and_drop_default():
+    replicator, ch_structure = run_alter(
+        "ALTER TABLE `t` ALTER COLUMN `a` SET DEFAULT 1, ALTER COLUMN `b` DROP DEFAULT",
+        mysql_fields=[
+            ('id', 'bigint', ''),
+            ('a', 'int(11)', 'DEFAULT NULL'),
+            ('b', 'int(11)', "DEFAULT 'x'"),
+        ],
+        ch_fields=[
+            ('id', 'Int64', ''),
+            ('a', 'Nullable(Int32)', ''),
+            ('b', 'Nullable(Int32)', '', "'x'"),
+        ],
+    )
+
+    assert replicator.clickhouse_api.queries == [
+        "ALTER TABLE `db`.`t`  MODIFY COLUMN `a` Nullable(Int32) DEFAULT 1 COMMENT ''",
+        "ALTER TABLE `db`.`t`  MODIFY COLUMN `b` Nullable(Int32) REMOVE DEFAULT",
+    ]
+    assert ch_structure.get_field('a').default == '1'
+    assert ch_structure.get_field('b').default == ''
+    mysql_structure, _ = replicator.state.tables_structure['t']
+    assert mysql_structure.get_field('a').parameters == 'DEFAULT 1'
+    assert mysql_structure.get_field('b').parameters == ''

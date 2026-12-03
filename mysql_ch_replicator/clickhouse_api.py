@@ -46,6 +46,13 @@ TABLE_ALREADY_APPLIED_ERRORS = frozenset({
     ('UNKNOWN_TABLE', 60),              # table does not exist
 })
 
+# MODIFY COLUMN ... REMOVE DEFAULT is not idempotent in ClickHouse: it fails
+# with BAD_ARGUMENTS when the column has no default left - which is exactly
+# the "already applied" outcome of a replayed DROP DEFAULT / SET DEFAULT NULL.
+DEFAULT_REMOVAL_ALREADY_APPLIED_ERRORS = COLUMN_ALREADY_APPLIED_ERRORS | {
+    ('BAD_ARGUMENTS', 36),
+}
+
 
 def is_already_applied_ddl_error(error, tolerated_errors) -> bool:
     """True if `error` is one of `tolerated_errors` (i.e. the DDL was applied)."""
