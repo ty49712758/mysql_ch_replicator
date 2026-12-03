@@ -339,9 +339,11 @@ def test_alter_column_drop_default():
     assert mysql_structure.get_field('age').parameters == ''
 
 
-def test_alter_column_drop_default_without_existing_default_is_plain_modify():
-    # no default tracked in the state: REMOVE DEFAULT would error in
-    # ClickHouse (BAD_ARGUMENTS), a plain MODIFY is a harmless no-op
+def test_alter_column_drop_default_always_states_removal():
+    # ClickHouse keeps the old default when MODIFY omits the DEFAULT clause,
+    # so the removal is stated even when nothing is tracked in the state;
+    # this also self-heals a stale tracked default. ClickHouse errors when
+    # there is nothing to remove (tolerated as already-applied on replay).
     replicator, ch_structure = run_alter(
         "ALTER TABLE `t` ALTER COLUMN `age` DROP DEFAULT",
         mysql_fields=[('id', 'bigint', ''), ('age', 'int(11)', 'DEFAULT NULL')],
@@ -349,9 +351,65 @@ def test_alter_column_drop_default_without_existing_default_is_plain_modify():
     )
 
     assert replicator.clickhouse_api.queries == [
-        "ALTER TABLE `db`.`t`  MODIFY COLUMN `age` Nullable(Int32) COMMENT ''",
+        "ALTER TABLE `db`.`t`  MODIFY COLUMN `age` Nullable(Int32) REMOVE DEFAULT",
     ]
     assert ch_structure.get_field('age').default == ''
+
+
+def test_alter_modify_column_without_default_clears_tracked_default():
+    replicator, ch_structure = run_alter(
+        "ALTER TABLE `t` MODIFY COLUMN `id` bigint NOT NULL COMMENT 'x'",
+        mysql_fields=[('id', 'bigint', 'NOT NULL')],
+        ch_fields=[('id', 'Int64', '', '9')],
+    )
+
+    assert replicator.clickhouse_api.queries == [
+        "ALTER TABLE `db`.`t`  MODIFY COLUMN `id` Int64 COMMENT 'x'",
+        "ALTER TABLE `db`.`t`  MODIFY COLUMN `id` Int64 REMOVE DEFAULT",
+    ]
+    assert ch_structure.get_field('id').default == ''
+
+
+def test_alter_modify_column_without_default_and_without_tracked_default():
+    replicator, ch_structure = run_alter(
+        "ALTER TABLE `t` MODIFY COLUMN `id` bigint NOT NULL COMMENT 'x'",
+        mysql_fields=[('id', 'bigint', 'NOT NULL')],
+        ch_fields=[('id', 'Int64', '')],
+    )
+
+    assert replicator.clickhouse_api.queries == [
+        "ALTER TABLE `db`.`t`  MODIFY COLUMN `id` Int64 COMMENT 'x'",
+    ]
+    assert ch_structure.get_field('id').default == ''
+
+
+def test_alter_modify_column_to_not_null_adds_backfill_default():
+    replicator, ch_structure = run_alter(
+        "ALTER TABLE `t` MODIFY COLUMN `cnt` int NOT NULL",
+        mysql_fields=[('id', 'bigint', ''), ('cnt', 'int', 'NOT NULL')],
+        ch_fields=[('id', 'Int64', ''), ('cnt', 'Nullable(Int32)', '')],
+    )
+
+    # converting Nullable -> non-Nullable: the mutation backfills the old
+    # NULLs, which requires an explicit default
+    assert replicator.clickhouse_api.queries == [
+        "ALTER TABLE `db`.`t`  MODIFY COLUMN `cnt` Int32 DEFAULT 0 COMMENT ''",
+    ]
+    assert ch_structure.get_field('cnt').default == ''
+
+
+def test_alter_change_column_without_default_clears_tracked_default():
+    replicator, ch_structure = run_alter(
+        "ALTER TABLE `t` CHANGE COLUMN `id` `id` bigint NOT NULL COMMENT 'x'",
+        mysql_fields=[('id', 'bigint', 'NOT NULL')],
+        ch_fields=[('id', 'Int64', '', '9')],
+    )
+
+    assert replicator.clickhouse_api.queries == [
+        "ALTER TABLE `db`.`t`  MODIFY COLUMN id Int64 COMMENT 'x'",
+        "ALTER TABLE `db`.`t`  MODIFY COLUMN id Int64 REMOVE DEFAULT",
+    ]
+    assert ch_structure.get_field('id').default == ''
 
 
 def test_alter_column_set_unsupported_expression_is_skipped_with_warning(caplog):

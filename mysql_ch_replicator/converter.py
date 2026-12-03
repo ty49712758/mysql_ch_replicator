@@ -1520,24 +1520,26 @@ class MysqlToClickhouseConverter:
 
         target_table_name = self.db_replicator.get_target_table_name(table_name)
         on_cluster = self.db_replicator.clickhouse_api.get_on_cluster_clause()
-        # ClickHouse keeps the existing default when MODIFY COLUMN omits the
-        # DEFAULT clause, so a cleared default must be stated explicitly with
-        # REMOVE DEFAULT. REMOVE DEFAULT cannot be combined with the COMMENT
-        # clause and errors when no default exists (tolerated on replay); the
-        # comment is left untouched, which matches MySQL's ALTER COLUMN.
         if column_default:
-            column_change_clause = f' DEFAULT {column_default}{modify_comment_clause(ch_field.comment)}'
-        elif ch_field.default:
-            column_change_clause = ' REMOVE DEFAULT'
-        else:
-            column_change_clause = modify_comment_clause(ch_field.comment)
-        query = (
-            f'ALTER TABLE `{db_name}`.`{target_table_name}` {on_cluster} '
-            f'MODIFY COLUMN `{column_name}` {ch_field.field_type}{column_change_clause}'
-        )
-        if column_default:
+            query = (
+                f'ALTER TABLE `{db_name}`.`{target_table_name}` {on_cluster} '
+                f'MODIFY COLUMN `{column_name}` {ch_field.field_type}'
+                f' DEFAULT {column_default}{modify_comment_clause(ch_field.comment)}'
+            )
             self.db_replicator.clickhouse_api.execute_ddl_command(query)
         else:
+            # Cleared default (DROP DEFAULT / SET DEFAULT NULL): ClickHouse
+            # keeps the old default when MODIFY COLUMN omits the DEFAULT
+            # clause, so the removal is always stated explicitly. REMOVE
+            # DEFAULT cannot carry a COMMENT clause; MySQL's ALTER COLUMN
+            # never changes the comment, so leaving it untouched mirrors
+            # MySQL. A removal on a column that has no default anymore
+            # (replay or drift) is tolerated as already-applied, which also
+            # self-heals a stale tracked default.
+            query = (
+                f'ALTER TABLE `{db_name}`.`{target_table_name}` {on_cluster} '
+                f'MODIFY COLUMN `{column_name}` {ch_field.field_type} REMOVE DEFAULT'
+            )
             self.db_replicator.clickhouse_api.execute_ddl_command(
                 query, tolerated_errors=DEFAULT_REMOVAL_ALREADY_APPLIED_ERRORS,
             )
@@ -1577,41 +1579,57 @@ class MysqlToClickhouseConverter:
             table_structure = self.db_replicator.state.tables_structure[table_name]
             mysql_table_structure: TableStructure = table_structure[0]
             ch_table_structure: TableStructure = table_structure[1]
+            target_table_name = self.db_replicator.get_target_table_name(table_name)
+            on_cluster = self.db_replicator.clickhouse_api.get_on_cluster_clause()
+
+            # read before the state update below: it replaces the field object
+            current_field = ch_table_structure.get_field(column_name)
 
             mysql_table_structure.update_field(
-                TableField(name=column_name, field_type=column_type_mysql, comment=comment),
+                TableField(name=column_name, field_type=column_type_mysql,
+                           parameters=column_type_mysql_parameters, comment=comment),
             )
 
             ch_table_structure.update_field(
                 TableField(name=column_name, field_type=column_type_ch, comment=comment, default=column_default),
             )
 
-        target_table_name = self.db_replicator.get_target_table_name(table_name) if self.db_replicator else table_name
-        on_cluster = self.db_replicator.clickhouse_api.get_on_cluster_clause() if self.db_replicator else ''
-        # Prefer the MySQL literal DEFAULT when one is present, otherwise fall
-        # back to a synthetic value when converting nullable -> non-nullable.
-        default_clause_str = default_clause(column_default)
-        if self.db_replicator and not default_clause_str and 'not null' in column_type_mysql_parameters.lower():
-            # When converting to NOT NULL in MySQL, we need to add DEFAULT in ClickHouse
-            # because ClickHouse requires DEFAULT when converting from nullable to non-nullable
-            current_field = ch_table_structure.get_field(column_name)
-            if current_field:
-                # Always add DEFAULT when converting to NOT NULL in MySQL
-                # because ClickHouse might have the column as nullable even if we think it's not
-                # Extract the base type (remove Nullable wrapper if present)
-                field_type = current_field.field_type
-                if field_type.startswith('Nullable('):
-                    inner_type = field_type[9:-1]
-                else:
-                    inner_type = field_type
-                default_clause_str = f' DEFAULT {self.__get_default_value_for_type(inner_type)}'
-        
-        query = (
-            f'ALTER TABLE `{db_name}`.`{target_table_name}` {on_cluster} '
-            f'MODIFY COLUMN `{column_name}` {column_type_ch}{default_clause_str}{modify_comment_clause(comment)}'
-        )
-        if self.db_replicator:
-            self.db_replicator.clickhouse_api.execute_ddl_command(query)
+            # Without an explicit DEFAULT, MySQL resets the column default to
+            # the implicit value, but ClickHouse keeps the old default unless
+            # told to remove it.
+            column_default_final = column_default
+            if (
+                not column_default_final
+                and current_field is not None
+                and current_field.field_type.startswith('Nullable(')
+                and not column_type_ch.startswith('Nullable(')
+            ):
+                # Nullable -> non-nullable conversion: the mutation backfills
+                # the old NULLs, which requires an explicit default.
+                column_default_final = self.__get_default_value_for_type(column_type_ch)
+
+            query_prefix = (
+                f'ALTER TABLE `{db_name}`.`{target_table_name}` {on_cluster} '
+                f'MODIFY COLUMN `{column_name}` {column_type_ch}'
+            )
+            if column_default_final:
+                self.db_replicator.clickhouse_api.execute_ddl_command(
+                    f'{query_prefix} DEFAULT {column_default_final}{modify_comment_clause(comment)}'
+                )
+            elif current_field is not None and current_field.default:
+                # REMOVE DEFAULT cannot carry a COMMENT clause, so the new
+                # comment and the default removal go as two statements.
+                self.db_replicator.clickhouse_api.execute_ddl_command(
+                    f'{query_prefix}{modify_comment_clause(comment)}'
+                )
+                self.db_replicator.clickhouse_api.execute_ddl_command(
+                    f'{query_prefix} REMOVE DEFAULT',
+                    tolerated_errors=DEFAULT_REMOVAL_ALREADY_APPLIED_ERRORS,
+                )
+            else:
+                self.db_replicator.clickhouse_api.execute_ddl_command(
+                    f'{query_prefix}{modify_comment_clause(comment)}'
+                )
 
     def __get_default_value_for_type(self, ch_type: str) -> str:
         """Get appropriate default value for ClickHouse type when converting from nullable to non-nullable"""
@@ -1762,18 +1780,49 @@ class MysqlToClickhouseConverter:
                     or current_field.default != column_default):
 
                 mysql_table_structure.update_field(
-                    TableField(name=column_name, field_type=column_type_mysql, comment=comment),
+                    TableField(name=column_name, field_type=column_type_mysql,
+                               parameters=column_type_mysql_parameters, comment=comment),
                 )
 
                 ch_table_structure.update_field(
                     TableField(name=column_name, field_type=column_type_ch, comment=comment, default=column_default),
                 )
 
-                query = (
+                # CHANGE COLUMN redefines the column: without an explicit
+                # DEFAULT, MySQL resets the default to the implicit value, but
+                # ClickHouse keeps the old default unless told to remove it.
+                column_default_final = column_default
+                if (
+                    not column_default_final
+                    and current_column_type_ch.startswith('Nullable(')
+                    and not column_type_ch.startswith('Nullable(')
+                ):
+                    # Nullable -> non-nullable conversion: the mutation
+                    # backfills the old NULLs, which requires a default.
+                    column_default_final = self.__get_default_value_for_type(column_type_ch)
+
+                query_prefix = (
                     f'ALTER TABLE `{db_name}`.`{target_table_name}` {on_cluster} '
-                    f'MODIFY COLUMN {column_name} {column_type_ch}{default_clause(column_default)}{modify_comment_clause(comment)}'
+                    f'MODIFY COLUMN {column_name} {column_type_ch}'
                 )
-                self.db_replicator.clickhouse_api.execute_ddl_command(query)
+                if column_default_final:
+                    self.db_replicator.clickhouse_api.execute_ddl_command(
+                        f'{query_prefix} DEFAULT {column_default_final}{modify_comment_clause(comment)}'
+                    )
+                elif current_field.default:
+                    # REMOVE DEFAULT cannot carry a COMMENT clause, so the new
+                    # comment and the default removal go as two statements.
+                    self.db_replicator.clickhouse_api.execute_ddl_command(
+                        f'{query_prefix}{modify_comment_clause(comment)}'
+                    )
+                    self.db_replicator.clickhouse_api.execute_ddl_command(
+                        f'{query_prefix} REMOVE DEFAULT',
+                        tolerated_errors=DEFAULT_REMOVAL_ALREADY_APPLIED_ERRORS,
+                    )
+                else:
+                    self.db_replicator.clickhouse_api.execute_ddl_command(
+                        f'{query_prefix}{modify_comment_clause(comment)}'
+                    )
 
             if column_name != new_column_name:
                 curr_field_mysql = mysql_table_structure.get_field(column_name)
