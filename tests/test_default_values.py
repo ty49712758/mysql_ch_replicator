@@ -26,11 +26,27 @@ def test_supported_literal_defaults(parameters, ch_type, expected):
     assert parse_mysql_default(parameters, ch_type) == expected
 
 
+@pytest.mark.parametrize('parameters,ch_type,expected', [
+    ("DEFAULT CURRENT_TIMESTAMP", "DateTime", "now()"),
+    ("DEFAULT CURRENT_TIMESTAMP", "DateTime64", "now64()"),
+    ("DEFAULT CURRENT_TIMESTAMP", "DateTime64(3)", "now64(3)"),
+    ("DEFAULT CURRENT_TIMESTAMP", "Nullable(DateTime64)", "now64()"),
+    ("DEFAULT CURRENT_TIMESTAMP(3)", "DateTime64", "now64(3)"),
+    ("DEFAULT CURRENT_TIMESTAMP(6)", "DateTime64(6)", "now64(6)"),
+    ("DEFAULT CURRENT_TIMESTAMP(3)", "Nullable(DateTime64)", "now64(3)"),
+    ("DEFAULT CURRENT_TIMESTAMP(3)", "DateTime", "now()"),
+    ("DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP", "DateTime64", "now64()"),
+    ("DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3)", "DateTime64", "now64(3)"),
+])
+def test_current_timestamp_defaults(parameters, ch_type, expected):
+    assert parse_mysql_default(parameters, ch_type) == expected
+
+
 @pytest.mark.parametrize('parameters,ch_type', [
     ("DEFAULT 1.5", "Int32"),
     ("DEFAULT '1.5'", "Int32"),
-    ("DEFAULT CURRENT_TIMESTAMP", "DateTime"),
-    ("DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP", "DateTime"),
+    ("DEFAULT NOW()", "DateTime"),
+    ("DEFAULT CURRENT_DATE", "Date"),
     ("DEFAULT NULL", "Nullable(String)"),
     ("DEFAULT b'0'", "String"),
     ("DEFAULT _utf8mb4'abc'", "String"),
@@ -83,9 +99,7 @@ def test_create_table_carries_literal_defaults():
     ddl = api.captured[0]
     assert '`age` Int32 DEFAULT 18' in ddl
     assert "`name` String DEFAULT 'nobody'" in ddl
-    # expressions are not mirrored, so no DEFAULT clause is emitted for `ts`
-    assert '`ts`' in ddl
-    assert 'CURRENT_TIMESTAMP' not in ddl
+    assert '`ts` Nullable(DateTime64) DEFAULT now64()' in ddl
 
 
 # --- ALTER TABLE ----------------------------------------------------------------
@@ -166,15 +180,26 @@ def test_alter_add_column_carries_literal_default():
     assert ch_structure.get_field('country').default == "''"
 
 
-def test_alter_add_column_skips_expression_default():
+def test_alter_add_column_carries_current_timestamp_default():
     replicator, ch_structure = run_alter(
         "ALTER TABLE `t` ADD COLUMN `ts` timestamp DEFAULT CURRENT_TIMESTAMP",
     )
 
     assert replicator.clickhouse_api.queries == [
-        "ALTER TABLE `db`.`t`  ADD COLUMN IF NOT EXISTS `ts` Nullable(DateTime64) AFTER id",
+        "ALTER TABLE `db`.`t`  ADD COLUMN IF NOT EXISTS `ts` Nullable(DateTime64) DEFAULT now64() AFTER id",
     ]
-    assert ch_structure.get_field('ts').default == ''
+    assert ch_structure.get_field('ts').default == 'now64()'
+
+
+def test_alter_add_column_carries_current_timestamp_precision():
+    replicator, ch_structure = run_alter(
+        "ALTER TABLE `t` ADD COLUMN `ts` timestamp(3) DEFAULT CURRENT_TIMESTAMP(3)",
+    )
+
+    assert replicator.clickhouse_api.queries == [
+        "ALTER TABLE `db`.`t`  ADD COLUMN IF NOT EXISTS `ts` Nullable(DateTime64(3)) DEFAULT now64(3) AFTER id",
+    ]
+    assert ch_structure.get_field('ts').default == 'now64(3)'
 
 
 def test_alter_modify_column_carries_literal_default():
@@ -186,6 +211,19 @@ def test_alter_modify_column_carries_literal_default():
         "ALTER TABLE `db`.`t`  MODIFY COLUMN `id` Int64 DEFAULT 9 COMMENT ''",
     ]
     assert ch_structure.get_field('id').default == '9'
+
+
+def test_alter_modify_column_carries_current_timestamp_default():
+    replicator, ch_structure = run_alter(
+        "ALTER TABLE `t` MODIFY COLUMN `ts` timestamp(3) DEFAULT CURRENT_TIMESTAMP(3)",
+        mysql_fields=[('id', 'bigint', ''), ('ts', 'timestamp(3)', '')],
+        ch_fields=[('id', 'Int64', ''), ('ts', 'Nullable(DateTime64(3))', '')],
+    )
+
+    assert replicator.clickhouse_api.queries == [
+        "ALTER TABLE `db`.`t`  MODIFY COLUMN `ts` Nullable(DateTime64(3)) DEFAULT now64(3) COMMENT ''",
+    ]
+    assert ch_structure.get_field('ts').default == 'now64(3)'
 
 
 def test_alter_change_column_carries_literal_default():

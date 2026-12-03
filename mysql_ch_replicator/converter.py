@@ -505,24 +505,69 @@ def _normalize_mysql_number(value: str, ch_type_lower: str) -> str:
     return ''
 
 
-def parse_mysql_default(field_parameters: str, clickhouse_type: str) -> str:
-    """Extract a supported MySQL literal DEFAULT and render it for ClickHouse.
+CURRENT_TIMESTAMP_RE = re.compile(r'^current_timestamp(?:\((\d+)\))?$', re.IGNORECASE)
 
-    Only literal constants are supported (integers, decimals and string
-    literals). Expressions such as CURRENT_TIMESTAMP are deliberately ignored
-    because they would make the two sides diverge.
+
+def _current_timestamp_precision(tokens, token_idx):
+    """Return the fractional-seconds precision of the CURRENT_TIMESTAMP token
+    at tokens[token_idx], or None when no explicit precision is given."""
+    match = CURRENT_TIMESTAMP_RE.match(tokens[token_idx])
+    if match is None:
+        return None
+    if match.group(1) is not None:
+        return match.group(1)
+    # 'CURRENT_TIMESTAMP' may be followed by a separate '(n)' token.
+    if token_idx + 1 < len(tokens):
+        lookahead = tokens[token_idx + 1]
+        group = re.match(r'^\((\d+)\)$', lookahead)
+        if group:
+            return group.group(1)
+    return None
+
+
+def _render_current_timestamp_default(ch_type_lower: str, precision) -> str:
+    """Render the ClickHouse default for a MySQL CURRENT_TIMESTAMP default.
+
+    DateTime columns map to now(); DateTime64 columns map to now64() (or
+    now64(n) when a fractional precision is known). Returns '' for other types.
+    """
+    if ch_type_lower.startswith('datetime64'):
+        scale = precision
+        if scale is None:
+            column_scale = re.match(r'^datetime64\((\d+)', ch_type_lower)
+            if column_scale:
+                scale = column_scale.group(1)
+        if scale is not None:
+            return f'now64({scale})'
+        return 'now64()'
+    if ch_type_lower == 'datetime':
+        return 'now()'
+    return ''
+
+
+def parse_mysql_default(field_parameters: str, clickhouse_type: str) -> str:
+    """Extract a supported MySQL DEFAULT and render it for ClickHouse.
+
+    Supported defaults:
+      - literal constants: integers, decimals and string literals;
+      - CURRENT_TIMESTAMP / CURRENT_TIMESTAMP(n), mapped to now()/now64(...)
+        according to the target ClickHouse column type.
+
+    Anything else (arbitrary expressions, NULL, bit/character-set literals)
+    returns '' because it would make the two sides diverge or is implicit.
 
     Returns the ClickHouse default expression (without the leading DEFAULT
     keyword), or '' when there is no default or it is not supported.
     """
     tokens = _tokenize_default_parameters(field_parameters)
-    default_token = None
+    default_idx = None
     for idx, token in enumerate(tokens):
         if token.lower() == 'default' and idx + 1 < len(tokens):
-            default_token = tokens[idx + 1]
+            default_idx = idx + 1
             break
-    if default_token is None:
+    if default_idx is None:
         return ''
+    default_token = tokens[default_idx]
 
     ch_type = clickhouse_type.strip()
     if ch_type.startswith('Nullable(') and ch_type.endswith(')'):
@@ -536,6 +581,11 @@ def parse_mysql_default(field_parameters: str, clickhouse_type: str) -> str:
     )
     is_string = ch_type_lower == 'string' or ch_type_lower.startswith('fixedstring(')
     is_enum = ch_type_lower.startswith('enum')
+
+    # CURRENT_TIMESTAMP / CURRENT_TIMESTAMP(n) -> now() / now64(...).
+    if CURRENT_TIMESTAMP_RE.match(default_token):
+        precision = _current_timestamp_precision(tokens, default_idx)
+        return _render_current_timestamp_default(ch_type_lower, precision)
 
     # String literal default.
     if default_token[0] in ("'", '"'):
