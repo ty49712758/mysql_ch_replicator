@@ -343,7 +343,7 @@ curl http://127.0.0.1:9128/metrics
 | `mysql_ch_replicator_mysql_latest_position` | — | MySQL 最新 binlog 文件序号 |
 | `mysql_ch_replicator_health_status` | — | 整体状态(0=ok,1=degraded,2=starting) |
 
-Prometheus 抓取配置与告警规则样例见 `deploy/prometheus/prometheus.yml` 与 `deploy/prometheus/rules.yml`。
+Prometheus 抓取配置与告警规则样例见 `deploy/prometheus/prometheus.yml` 与 `deploy/prometheus/rules.yml`;Grafana 仪表盘样例见 `deploy/grafana/mysql_ch_replicator_dashboard.json`(在 Grafana 中通过 `Dashboards → Import` 导入,并选择 Prometheus 数据源)。
 
 ---
 

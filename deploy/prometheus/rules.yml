@@ -5,12 +5,12 @@ groups:
   - name: mysql_ch_replicator
     rules:
       - alert: ReplicationLagHigh
-        expr: mysql_ch_replicator_lag_bytes > 100 * 1024 * 1024
+        expr: mysql_ch_replicator_lag_bytes > 1 * 1024 * 1024
         for: 5m
         labels:
           severity: warning
         annotations:
-          summary: "数据库 {{ $labels.database }} 复制延迟超过 100MB"
+          summary: "数据库 {{ $labels.database }} 复制延迟超过 1MB"
 
       - alert: ReplicatorProcessDown
         expr: mysql_ch_replicator_up == 0
