@@ -4,7 +4,8 @@ import time
 import sys
 import threading
 from uvicorn import Config, Server
-from fastapi import APIRouter, FastAPI
+from fastapi import APIRouter, FastAPI, Response
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
 from logging import getLogger
 
@@ -14,7 +15,7 @@ from .monitoring import bnum
 from .utils import ProcessRunner, GracefulKiller
 from .binlog_replicator import DataReader
 
-from . import db_replicator
+from . import db_replicator, metrics
 
 
 logger = getLogger(__name__)
@@ -83,6 +84,7 @@ class Runner:
         config = Config(app=app, host=self.config.http_host, port=self.config.http_port)
         self.router = APIRouter()
         self.router.add_api_route("/health", self.health, methods=["GET"])
+        self.router.add_api_route("/metrics", self.metrics, methods=["GET"])
         app.include_router(self.router)
 
         self.http_server = Server(config)
@@ -98,6 +100,38 @@ class Runner:
             'databases': databases_status,
             'processes': processes,
         }
+
+    def metrics(self):
+        mysql_info = self._get_mysql_binlog_info()
+        processes = self._get_processes_status(0, 0, 0)
+        databases_status = self._get_databases_status(mysql_info)
+        binlog_status = self._get_binlog_status(mysql_info, databases_status)
+
+        metrics.process_up.labels(process='binlog_replicator').set(
+            int(processes['binlog_replicator']['alive']))
+        metrics.process_up.labels(process='db_optimizer').set(
+            int(processes['db_optimizer']['alive']))
+        for db_name, process_status in processes['db_replicators'].items():
+            metrics.process_up.labels(process=f'db_replicator:{db_name}').set(
+                int(process_status['alive']))
+
+        for db_name, status in databases_status.items():
+            lag = status.get('lag_bytes')
+            if lag is not None:
+                metrics.lag_bytes.labels(database=db_name).set(lag)
+
+        mysql_latest = binlog_status.get('mysql_latest')
+        if mysql_latest:
+            metrics.mysql_latest_position.set(bnum(mysql_latest))
+
+        replicator_position = binlog_status.get('replicator_position')
+        if replicator_position:
+            metrics.replicator_position.set(bnum(replicator_position[0]))
+
+        overall = self._get_overall_status(processes)
+        metrics.health_status.set({'ok': 0, 'degraded': 1, 'starting': 2}.get(overall, 1))
+
+        return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
     def _get_mysql_binlog_info(self):
         try:

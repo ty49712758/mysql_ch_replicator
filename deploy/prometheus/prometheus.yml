@@ -1,0 +1,16 @@
+# Prometheus 抓取 mysql_ch_replicator 的样例配置。
+# 用法: prometheus --config.file=prometheus.yml
+# 启动前请把 targets 里的地址改成 replicator 实际监听的 http_host:http_port。
+
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  - rules.yml
+
+scrape_configs:
+  - job_name: mysql-ch-replicator
+    metrics_path: /metrics
+    static_configs:
+      - targets: ['127.0.0.1:9128']

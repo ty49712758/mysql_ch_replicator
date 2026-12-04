@@ -327,6 +327,24 @@ curl http://127.0.0.1:9128/health
 
 `/health` 为只读接口,返回各库复制状态、binlog 位点差以及各子进程运行状态。接口文档在 `/docs`。生产环境建议绑定 `127.0.0.1` 或置于防火墙/反向代理之后。
 
+`/metrics` 以 Prometheus 文本格式暴露监控指标,供 Prometheus 抓取与告警:
+
+```bash
+curl http://127.0.0.1:9128/metrics
+```
+
+主要指标:
+
+| 指标 | 标签 | 说明 |
+|------|------|------|
+| `mysql_ch_replicator_lag_bytes` | `database` | 各库字节级复制延迟 |
+| `mysql_ch_replicator_up` | `process` | 子进程存活状态(1/0) |
+| `mysql_ch_replicator_replicator_position` | — | replicator 当前 binlog 文件序号 |
+| `mysql_ch_replicator_mysql_latest_position` | — | MySQL 最新 binlog 文件序号 |
+| `mysql_ch_replicator_health_status` | — | 整体状态(0=ok,1=degraded,2=starting) |
+
+Prometheus 抓取配置与告警规则样例见 `deploy/prometheus/prometheus.yml` 与 `deploy/prometheus/rules.yml`。
+
 ---
 
 ## 6. 服务器前置条件

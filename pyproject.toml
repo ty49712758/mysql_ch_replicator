@@ -18,6 +18,7 @@ sqlparse = ">= 0.5.1"
 fastapi = "^0.115.6"
 uvicorn = "^0.34.0"
 requests = "^2.32.3"
+prometheus-client = "^0.21.0"
 
 
 [build-system]
