@@ -131,6 +131,9 @@ class Runner:
         overall = self._get_overall_status(processes)
         metrics.health_status.set({'ok': 0, 'degraded': 1, 'starting': 2}.get(overall, 1))
 
+        metrics.source_database.info({'host': self.config.mysql.host})
+        metrics.target_database.info({'host': self.config.clickhouse.host})
+
         return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
     def _get_mysql_binlog_info(self):
