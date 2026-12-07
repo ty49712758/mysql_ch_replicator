@@ -337,7 +337,9 @@ class State:
 
 
 class BinlogReplicator:
-    SAVE_UPDATE_INTERVAL = 60
+    # Persist the latest received binlog position frequently so that the exposed
+    # fetch lag stays close to zero when only non-replicated databases are writing.
+    SAVE_UPDATE_INTERVAL = 1
     BINLOG_CLEAN_INTERVAL = 5 * 60
     READ_LOG_INTERVAL = 0.3
 

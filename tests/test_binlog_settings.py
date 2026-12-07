@@ -1,5 +1,6 @@
 import json
 import logging
+import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
@@ -129,6 +130,26 @@ def test_update_state_does_not_wipe_saved_position_with_none(tmp_path):
 
     assert replicator.state.last_seen_transaction == transaction
     assert replicator.state.prev_last_seen_transaction == transaction
+
+
+def test_save_update_interval_is_short_enough_for_fetch_lag(tmp_path):
+    """The fetch lag reads state.json, so the position must be persisted promptly."""
+    assert BinlogReplicator.SAVE_UPDATE_INTERVAL <= 1
+
+
+def test_latest_received_position_is_persisted_within_the_interval(tmp_path):
+    replicator = make_replicator(tmp_path)
+    replicator.state.save = Mock()
+    now = time.time()
+
+    replicator.last_state_update = now
+    replicator.update_state_if_required(('mysql-bin.000010', 100))
+    replicator.state.save.assert_not_called()
+
+    replicator.last_state_update = now - BinlogReplicator.SAVE_UPDATE_INTERVAL
+    replicator.update_state_if_required(('mysql-bin.000010', 200))
+    replicator.state.save.assert_called_once_with()
+    assert replicator.state.last_seen_transaction == ('mysql-bin.000010', 200)
 
 
 POSITION_OVERFLOW_MESSAGE = 'Client requested master to start replication from position > file size'

@@ -7,6 +7,12 @@ lag_bytes = Gauge(
     ['database'],
 )
 
+# Binlog fetch lag between the MySQL master and the locally fetched position.
+binlog_lag_bytes = Gauge(
+    'mysql_ch_replicator_binlog_lag_bytes',
+    'Binlog fetch lag in bytes (MySQL master position vs locally fetched position)',
+)
+
 # Whether each replicator subprocess is currently alive (1) or not (0).
 process_up = Gauge(
     'mysql_ch_replicator_up',

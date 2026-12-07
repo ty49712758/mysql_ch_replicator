@@ -120,6 +120,10 @@ class Runner:
             if lag is not None:
                 metrics.lag_bytes.labels(database=db_name).set(lag)
 
+        binlog_lag = binlog_status.get('lag_bytes')
+        if binlog_lag is not None:
+            metrics.binlog_lag_bytes.set(binlog_lag)
+
         mysql_latest = binlog_status.get('mysql_latest')
         if mysql_latest:
             metrics.mysql_latest_position.set(bnum(mysql_latest))
@@ -191,18 +195,25 @@ class Runner:
         except Exception:
             logger.warning('failed to read binlog state for health', exc_info=True)
 
-        lag_values = [
-            status.get('lag_bytes')
-            for status in databases_status.values()
-            if status.get('lag_bytes') is not None
-        ]
-        lag_bytes = max(lag_values) if lag_values else None
-
         return {
             'mysql_latest': mysql_info.get('latest_file') if mysql_info else None,
             'replicator_position': list(last_seen_transaction) if last_seen_transaction else None,
-            'lag_bytes': lag_bytes,
+            'lag_bytes': self._compute_fetch_lag_bytes(last_seen_transaction, mysql_info),
         }
+
+    def _compute_fetch_lag_bytes(self, transaction, mysql_info):
+        """Bytes between the locally fetched binlog position and the MySQL master position."""
+        if transaction is None or not mysql_info:
+            return None
+        master = mysql_info.get('master')
+        files_sizes = mysql_info.get('files_sizes')
+        if not master or not files_sizes:
+            return None
+        binlog_files = {name for name, _ in files_sizes}
+        # A purged file has no known size, so the offset would be misleading.
+        if transaction[0] not in binlog_files or master[0] not in binlog_files:
+            return None
+        return self._compute_lag_bytes(transaction, master, files_sizes)
 
     def _get_databases_status(self, mysql_info):
         return {

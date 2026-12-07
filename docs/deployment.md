@@ -338,6 +338,7 @@ curl http://127.0.0.1:9128/metrics
 | 指标 | 标签 | 说明 |
 |------|------|------|
 | `mysql_ch_replicator_lag_bytes` | `database` | 各库字节级复制延迟 |
+| `mysql_ch_replicator_binlog_lag_bytes` | — | MySQL 主库位点与本地已拉取 binlog 位点的全局字节差，对应 `/health` 的 `binlog.lag_bytes` |
 | `mysql_ch_replicator_up` | `process` | 子进程存活状态(1/0) |
 | `mysql_ch_replicator_replicator_position` | — | replicator 当前 binlog 文件序号 |
 | `mysql_ch_replicator_mysql_latest_position` | — | MySQL 最新 binlog 文件序号 |
