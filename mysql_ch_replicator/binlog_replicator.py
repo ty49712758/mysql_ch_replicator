@@ -22,6 +22,7 @@ from .pymysqlreplication.row_event import (
 from .pymysqlreplication.event import QueryEvent
 
 from .config import Settings, BinlogReplicatorSettings
+from .mysql_api import MySQLApi
 from .utils import GracefulKiller
 
 
@@ -332,7 +333,7 @@ class State:
         })
         with open(file_name + '.tmp', 'wt') as f:
             f.write(data)
-        os.rename(file_name + '.tmp', file_name)
+        os.replace(file_name + '.tmp', file_name)
 
 
 class BinlogReplicator:
@@ -344,6 +345,19 @@ class BinlogReplicator:
         self.settings = settings
         self.mysql_settings = settings.mysql
         self.replicator_settings = settings.binlog_replicator
+        self.data_writer = DataWriter(self.replicator_settings)
+        self.state = State(os.path.join(self.replicator_settings.data_dir, 'state.json'))
+        logger.info(f'state start position: {self.state.prev_last_seen_transaction}')
+
+        log_file, log_pos = None, None
+        if self.state.prev_last_seen_transaction:
+            log_file, log_pos = self.state.prev_last_seen_transaction
+
+        self.stream = self._create_stream(log_file, log_pos)
+        self.last_state_update = 0
+        self.last_binlog_clear_time = 0
+
+    def _create_stream(self, log_file, log_pos):
         mysql_settings = {
             'host': self.mysql_settings.host,
             'port': self.mysql_settings.port,
@@ -353,26 +367,73 @@ class BinlogReplicator:
         }
         if self.replicator_settings.connect_timeout is not None:
             mysql_settings['connect_timeout'] = self.replicator_settings.connect_timeout
-        self.data_writer = DataWriter(self.replicator_settings)
-        self.state = State(os.path.join(self.replicator_settings.data_dir, 'state.json'))
-        logger.info(f'state start position: {self.state.prev_last_seen_transaction}')
-
-        log_file, log_pos = None, None
-        if self.state.prev_last_seen_transaction:
-            log_file, log_pos = self.state.prev_last_seen_transaction
-
-        self.stream = BinLogStreamReader(
+        return BinLogStreamReader(
             connection_settings=mysql_settings,
             server_id=random.randint(1, 2**32-2),
             blocking=False,
             resume_stream=True,
             log_pos=log_pos,
             log_file=log_file,
-            mysql_timezone=settings.mysql_timezone,
+            mysql_timezone=self.settings.mysql_timezone,
             slave_heartbeat=self.replicator_settings.heartbeat,
         )
-        self.last_state_update = 0
-        self.last_binlog_clear_time = 0
+
+    def _try_skip_to_next_binlog(self, error):
+        if (
+            len(error.args) != 2
+            or error.args[0] != 1236
+            or error.args[1] != 'Client requested master to start replication from position > file size'
+        ):
+            return None
+
+        log_file = self.stream.log_file
+        log_pos = self.stream.log_pos
+        prefix, separator, file_num = log_file.rpartition('.')
+        if not separator or not file_num.isdigit():
+            logger.warning(f'cannot determine next binlog file for {log_file}')
+            return None
+        next_log_file = f'{prefix}.{int(file_num) + 1:0{len(file_num)}d}'
+
+        try:
+            mysql_api = MySQLApi(
+                database=None,
+                mysql_settings=self.mysql_settings,
+                mysql_timezone=self.settings.mysql_timezone,
+            )
+            try:
+                binlog_files = dict(mysql_api.get_binlog_files_with_sizes())
+            finally:
+                mysql_api.close()
+        except Exception:
+            logger.warning('failed to verify binlog files before automatic position recovery', exc_info=True)
+            return None
+
+        actual_size = binlog_files.get(log_file)
+        if actual_size is None:
+            logger.warning(f'cannot recover binlog position: {log_file} is absent from SHOW BINARY LOGS')
+            return None
+        if log_pos <= actual_size:
+            logger.warning(
+                f'cannot recover binlog position: requested position {log_pos} '
+                f'does not exceed {log_file} size {actual_size}',
+            )
+            return None
+        if next_log_file not in binlog_files:
+            logger.warning(f'cannot recover binlog position: next binlog file {next_log_file} does not exist')
+            return None
+
+        new_transaction_id = (next_log_file, 4)
+        logger.critical(
+            f'binlog position {log_file}:{log_pos} exceeds file size {actual_size}; '
+            f'automatically skipping closed binlog and resuming from {next_log_file}:4',
+        )
+        self.state.prev_last_seen_transaction = new_transaction_id
+        self.state.last_seen_transaction = new_transaction_id
+        self.state.save()
+        self.last_state_update = time.time()
+        self.stream.close()
+        self.stream = self._create_stream(next_log_file, 4)
+        return new_transaction_id
 
     def clear_old_binlog_if_required(self):
         curr_time = time.time()
@@ -537,6 +598,10 @@ class BinlogReplicator:
                     time.sleep(BinlogReplicator.READ_LOG_INTERVAL)
 
             except OperationalError as e:
+                new_transaction_id = self._try_skip_to_next_binlog(e)
+                if new_transaction_id is not None:
+                    last_transaction_id = new_transaction_id
+                    continue
                 logger.error(f'operational error {str(e)}', exc_info=True)
                 time.sleep(15)
             except Exception as e:
