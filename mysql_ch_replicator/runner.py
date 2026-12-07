@@ -91,21 +91,25 @@ class Runner:
         self.http_server.run()
 
     def health(self, binlog_replicator_lines: int = 3, db_optimizer_lines: int = 3, db_replicators_lines: int = 3):
+        # Snapshot the local position before reading the MySQL master position, so a
+        # state update happening meanwhile cannot make the reported lag negative.
+        last_seen_transaction = self._get_last_seen_transaction()
         mysql_info = self._get_mysql_binlog_info()
         processes = self._get_processes_status(binlog_replicator_lines, db_optimizer_lines, db_replicators_lines)
         databases_status = self._get_databases_status(mysql_info)
         return {
             'status': self._get_overall_status(processes),
-            'binlog': self._get_binlog_status(mysql_info, databases_status),
+            'binlog': self._get_binlog_status(mysql_info, last_seen_transaction),
             'databases': databases_status,
             'processes': processes,
         }
 
     def metrics(self):
+        last_seen_transaction = self._get_last_seen_transaction()
         mysql_info = self._get_mysql_binlog_info()
         processes = self._get_processes_status(0, 0, 0)
         databases_status = self._get_databases_status(mysql_info)
-        binlog_status = self._get_binlog_status(mysql_info, databases_status)
+        binlog_status = self._get_binlog_status(mysql_info, last_seen_transaction)
 
         metrics.process_up.labels(process='binlog_replicator').set(
             int(processes['binlog_replicator']['alive']))
@@ -186,15 +190,16 @@ class Runner:
         with open(file_path, 'rt') as f:
             return json.load(f)
 
-    def _get_binlog_status(self, mysql_info, databases_status):
-        last_seen_transaction = None
+    def _get_last_seen_transaction(self):
         try:
             state = self._get_binlog_state()
             if state and state.get('last_seen_transaction') is not None:
-                last_seen_transaction = state['last_seen_transaction']
+                return state['last_seen_transaction']
         except Exception:
             logger.warning('failed to read binlog state for health', exc_info=True)
+        return None
 
+    def _get_binlog_status(self, mysql_info, last_seen_transaction):
         return {
             'mysql_latest': mysql_info.get('latest_file') if mysql_info else None,
             'replicator_position': list(last_seen_transaction) if last_seen_transaction else None,

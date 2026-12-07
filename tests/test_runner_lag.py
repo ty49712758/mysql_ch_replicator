@@ -37,7 +37,8 @@ def test_lag_is_gap_between_local_fetch_position_and_mysql_master(tmp_path):
     ]
 
     status = runner._get_binlog_status(
-        mysql_info(('mysql-bin.000003', 200), files_sizes), {},
+        mysql_info(('mysql-bin.000003', 200), files_sizes),
+        runner._get_last_seen_transaction(),
     )
 
     # latest offset: 100 + 1000 + 200 = 1300; local offset: 100 + 400 = 500
@@ -50,7 +51,9 @@ def test_lag_is_zero_when_caught_up(tmp_path):
     runner = make_runner(tmp_path, last_seen_transaction=transaction)
     files_sizes = [('mysql-bin.000003', 1000)]
 
-    status = runner._get_binlog_status(mysql_info(transaction, files_sizes), {})
+    status = runner._get_binlog_status(
+        mysql_info(transaction, files_sizes), runner._get_last_seen_transaction(),
+    )
 
     assert status['lag_bytes'] == 0
 
@@ -60,7 +63,8 @@ def test_lag_is_none_without_saved_state(tmp_path):
     files_sizes = [('mysql-bin.000003', 1000)]
 
     status = runner._get_binlog_status(
-        mysql_info(('mysql-bin.000003', 200), files_sizes), {},
+        mysql_info(('mysql-bin.000003', 200), files_sizes),
+        runner._get_last_seen_transaction(),
     )
 
     assert status['lag_bytes'] is None
@@ -69,7 +73,7 @@ def test_lag_is_none_without_saved_state(tmp_path):
 def test_lag_is_none_without_mysql_info(tmp_path):
     runner = make_runner(tmp_path, last_seen_transaction=('mysql-bin.000002', 400))
 
-    status = runner._get_binlog_status(None, {})
+    status = runner._get_binlog_status(None, runner._get_last_seen_transaction())
 
     assert status['lag_bytes'] is None
 
@@ -78,7 +82,9 @@ def test_lag_is_none_without_master_status(tmp_path):
     runner = make_runner(tmp_path, last_seen_transaction=('mysql-bin.000002', 400))
     files_sizes = [('mysql-bin.000002', 1000)]
 
-    status = runner._get_binlog_status(mysql_info(None, files_sizes), {})
+    status = runner._get_binlog_status(
+        mysql_info(None, files_sizes), runner._get_last_seen_transaction(),
+    )
 
     assert status['lag_bytes'] is None
 
@@ -91,7 +97,8 @@ def test_lag_is_none_when_local_binlog_file_was_purged(tmp_path):
     ]
 
     status = runner._get_binlog_status(
-        mysql_info(('mysql-bin.000003', 200), files_sizes), {},
+        mysql_info(('mysql-bin.000003', 200), files_sizes),
+        runner._get_last_seen_transaction(),
     )
 
     assert status['lag_bytes'] is None
@@ -118,3 +125,29 @@ def test_metrics_exposes_binlog_fetch_lag(tmp_path):
     metrics_text = response.body.decode()
 
     assert 'mysql_ch_replicator_binlog_lag_bytes 800.0' in metrics_text
+
+
+def test_health_snapshots_local_position_before_reading_master(tmp_path):
+    runner = make_runner(tmp_path, last_seen_transaction=('mysql-bin.000003', 100))
+    order = []
+
+    original_get_state = runner._get_binlog_state
+
+    def tracked_get_state():
+        order.append('state')
+        return original_get_state()
+
+    def tracked_mysql_info():
+        order.append('mysql')
+        return mysql_info(('mysql-bin.000003', 1000), [('mysql-bin.000003', 1000)])
+
+    runner._get_binlog_state = tracked_get_state
+    runner._get_mysql_binlog_info = tracked_mysql_info
+    runner._get_processes_status = Mock(return_value={})
+    runner._get_databases_status = Mock(return_value={})
+    runner._get_overall_status = Mock(return_value='ok')
+
+    response = runner.health()
+
+    assert order == ['state', 'mysql']
+    assert response['binlog']['lag_bytes'] == 900
