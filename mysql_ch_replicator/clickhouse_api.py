@@ -312,8 +312,6 @@ class ClickhouseApi:
             logger.error(f'error executing DDL: {query}: {e}')
             raise clickhouse_connect.driver.exceptions.DatabaseError(
                 f'{e} [query: {query}]',
-                code=getattr(e, 'code', None),
-                name=getattr(e, 'name', None),
             ) from e
 
     def recreate_database(self):

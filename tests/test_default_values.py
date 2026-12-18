@@ -317,7 +317,7 @@ def test_alter_column_set_default_null_resets_to_implicit():
     # ClickHouse keeps the old default when MODIFY omits the DEFAULT clause,
     # so the reset has to be stated explicitly with REMOVE DEFAULT
     assert replicator.clickhouse_api.queries == [
-        "ALTER TABLE `db`.`t`  MODIFY COLUMN `age` Nullable(Int32) REMOVE DEFAULT",
+        "ALTER TABLE `db`.`t`  MODIFY COLUMN `age` REMOVE DEFAULT",
     ]
     assert ch_structure.get_field('age').default == ''
     mysql_structure, _ = replicator.state.tables_structure['t']
@@ -332,7 +332,7 @@ def test_alter_column_drop_default():
     )
 
     assert replicator.clickhouse_api.queries == [
-        "ALTER TABLE `db`.`t`  MODIFY COLUMN `age` Nullable(Int32) REMOVE DEFAULT",
+        "ALTER TABLE `db`.`t`  MODIFY COLUMN `age` REMOVE DEFAULT",
     ]
     assert ch_structure.get_field('age').default == ''
     mysql_structure, _ = replicator.state.tables_structure['t']
@@ -351,7 +351,7 @@ def test_alter_column_drop_default_always_states_removal():
     )
 
     assert replicator.clickhouse_api.queries == [
-        "ALTER TABLE `db`.`t`  MODIFY COLUMN `age` Nullable(Int32) REMOVE DEFAULT",
+        "ALTER TABLE `db`.`t`  MODIFY COLUMN `age` REMOVE DEFAULT",
     ]
     assert ch_structure.get_field('age').default == ''
 
@@ -365,7 +365,7 @@ def test_alter_modify_column_without_default_clears_tracked_default():
 
     assert replicator.clickhouse_api.queries == [
         "ALTER TABLE `db`.`t`  MODIFY COLUMN `id` Int64 COMMENT 'x'",
-        "ALTER TABLE `db`.`t`  MODIFY COLUMN `id` Int64 REMOVE DEFAULT",
+        "ALTER TABLE `db`.`t`  MODIFY COLUMN `id` REMOVE DEFAULT",
     ]
     assert ch_structure.get_field('id').default == ''
 
@@ -407,7 +407,7 @@ def test_alter_change_column_without_default_clears_tracked_default():
 
     assert replicator.clickhouse_api.queries == [
         "ALTER TABLE `db`.`t`  MODIFY COLUMN id Int64 COMMENT 'x'",
-        "ALTER TABLE `db`.`t`  MODIFY COLUMN id Int64 REMOVE DEFAULT",
+        "ALTER TABLE `db`.`t`  MODIFY COLUMN id REMOVE DEFAULT",
     ]
     assert ch_structure.get_field('id').default == ''
 
@@ -451,7 +451,7 @@ def test_alter_column_mixed_set_and_drop_default():
 
     assert replicator.clickhouse_api.queries == [
         "ALTER TABLE `db`.`t`  MODIFY COLUMN `a` Nullable(Int32) DEFAULT 1 COMMENT ''",
-        "ALTER TABLE `db`.`t`  MODIFY COLUMN `b` Nullable(Int32) REMOVE DEFAULT",
+        "ALTER TABLE `db`.`t`  MODIFY COLUMN `b` REMOVE DEFAULT",
     ]
     assert ch_structure.get_field('a').default == '1'
     assert ch_structure.get_field('b').default == ''

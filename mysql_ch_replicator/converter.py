@@ -1531,14 +1531,15 @@ class MysqlToClickhouseConverter:
             # Cleared default (DROP DEFAULT / SET DEFAULT NULL): ClickHouse
             # keeps the old default when MODIFY COLUMN omits the DEFAULT
             # clause, so the removal is always stated explicitly. REMOVE
-            # DEFAULT cannot carry a COMMENT clause; MySQL's ALTER COLUMN
-            # never changes the comment, so leaving it untouched mirrors
-            # MySQL. A removal on a column that has no default anymore
-            # (replay or drift) is tolerated as already-applied, which also
-            # self-heals a stale tracked default.
+            # must directly follow the column name: newer ClickHouse rejects
+            # any column properties (type, COMMENT) before REMOVE, and
+            # MySQL's ALTER COLUMN never changes the comment anyway. A
+            # removal on a column that has no default anymore (replay or
+            # drift) is tolerated as already-applied, which also self-heals
+            # a stale tracked default.
             query = (
                 f'ALTER TABLE `{db_name}`.`{target_table_name}` {on_cluster} '
-                f'MODIFY COLUMN `{column_name}` {ch_field.field_type} REMOVE DEFAULT'
+                f'MODIFY COLUMN `{column_name}` REMOVE DEFAULT'
             )
             self.db_replicator.clickhouse_api.execute_ddl_command(
                 query, tolerated_errors=DEFAULT_REMOVAL_ALREADY_APPLIED_ERRORS,
@@ -1617,13 +1618,16 @@ class MysqlToClickhouseConverter:
                     f'{query_prefix} DEFAULT {column_default_final}{modify_comment_clause(comment)}'
                 )
             elif current_field is not None and current_field.default:
-                # REMOVE DEFAULT cannot carry a COMMENT clause, so the new
-                # comment and the default removal go as two statements.
+                # REMOVE must directly follow the column name: newer
+                # ClickHouse rejects any column properties (type, COMMENT)
+                # before REMOVE, so the type/comment change and the default
+                # removal go as two statements.
                 self.db_replicator.clickhouse_api.execute_ddl_command(
                     f'{query_prefix}{modify_comment_clause(comment)}'
                 )
                 self.db_replicator.clickhouse_api.execute_ddl_command(
-                    f'{query_prefix} REMOVE DEFAULT',
+                    f'ALTER TABLE `{db_name}`.`{target_table_name}` {on_cluster} '
+                    f'MODIFY COLUMN `{column_name}` REMOVE DEFAULT',
                     tolerated_errors=DEFAULT_REMOVAL_ALREADY_APPLIED_ERRORS,
                 )
             else:
@@ -1810,13 +1814,16 @@ class MysqlToClickhouseConverter:
                         f'{query_prefix} DEFAULT {column_default_final}{modify_comment_clause(comment)}'
                     )
                 elif current_field.default:
-                    # REMOVE DEFAULT cannot carry a COMMENT clause, so the new
-                    # comment and the default removal go as two statements.
+                    # REMOVE must directly follow the column name: newer
+                    # ClickHouse rejects any column properties (type, COMMENT)
+                    # before REMOVE, so the type/comment change and the default
+                    # removal go as two statements.
                     self.db_replicator.clickhouse_api.execute_ddl_command(
                         f'{query_prefix}{modify_comment_clause(comment)}'
                     )
                     self.db_replicator.clickhouse_api.execute_ddl_command(
-                        f'{query_prefix} REMOVE DEFAULT',
+                        f'ALTER TABLE `{db_name}`.`{target_table_name}` {on_cluster} '
+                        f'MODIFY COLUMN {column_name} REMOVE DEFAULT',
                         tolerated_errors=DEFAULT_REMOVAL_ALREADY_APPLIED_ERRORS,
                     )
                 else:
