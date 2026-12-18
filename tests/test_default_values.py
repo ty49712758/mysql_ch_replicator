@@ -373,8 +373,8 @@ def test_alter_modify_column_without_default_clears_tracked_default():
     )
 
     assert replicator.clickhouse_api.queries == [
-        "ALTER TABLE `db`.`t`  MODIFY COLUMN `id` Int64 COMMENT 'x'",
         "ALTER TABLE `db`.`t`  MODIFY COLUMN `id` REMOVE DEFAULT",
+        "ALTER TABLE `db`.`t`  MODIFY COLUMN `id` Int64 COMMENT 'x'",
     ]
     assert ch_structure.get_field('id').default == ''
 
@@ -415,8 +415,8 @@ def test_alter_change_column_without_default_clears_tracked_default():
     )
 
     assert replicator.clickhouse_api.queries == [
-        "ALTER TABLE `db`.`t`  MODIFY COLUMN id Int64 COMMENT 'x'",
         "ALTER TABLE `db`.`t`  MODIFY COLUMN id REMOVE DEFAULT",
+        "ALTER TABLE `db`.`t`  MODIFY COLUMN id Int64 COMMENT 'x'",
     ]
     assert ch_structure.get_field('id').default == ''
 

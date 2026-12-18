@@ -1629,15 +1629,16 @@ class MysqlToClickhouseConverter:
             elif current_field is not None and current_field.default:
                 # REMOVE must directly follow the column name: newer
                 # ClickHouse rejects any column properties (type, COMMENT)
-                # before REMOVE, so the type/comment change and the default
-                # removal go as two statements.
-                self.db_replicator.clickhouse_api.execute_ddl_command(
-                    f'{query_prefix}{modify_comment_clause(comment)}'
-                )
+                # before REMOVE. Remove the default first so the old default
+                # expression is not carried over (and converted) when the
+                # type changes, then apply the type/comment change.
                 self.db_replicator.clickhouse_api.execute_ddl_command(
                     f'ALTER TABLE `{db_name}`.`{target_table_name}` {on_cluster} '
                     f'MODIFY COLUMN `{column_name}` REMOVE DEFAULT',
                     tolerated_errors=DEFAULT_REMOVAL_ALREADY_APPLIED_ERRORS,
+                )
+                self.db_replicator.clickhouse_api.execute_ddl_command(
+                    f'{query_prefix}{modify_comment_clause(comment)}'
                 )
             else:
                 self.db_replicator.clickhouse_api.execute_ddl_command(
@@ -1825,15 +1826,16 @@ class MysqlToClickhouseConverter:
                 elif current_field.default:
                     # REMOVE must directly follow the column name: newer
                     # ClickHouse rejects any column properties (type, COMMENT)
-                    # before REMOVE, so the type/comment change and the default
-                    # removal go as two statements.
-                    self.db_replicator.clickhouse_api.execute_ddl_command(
-                        f'{query_prefix}{modify_comment_clause(comment)}'
-                    )
+                    # before REMOVE. Remove the default first so the old default
+                    # expression is not carried over (and converted) when the
+                    # type changes, then apply the type/comment change.
                     self.db_replicator.clickhouse_api.execute_ddl_command(
                         f'ALTER TABLE `{db_name}`.`{target_table_name}` {on_cluster} '
                         f'MODIFY COLUMN {column_name} REMOVE DEFAULT',
                         tolerated_errors=DEFAULT_REMOVAL_ALREADY_APPLIED_ERRORS,
+                    )
+                    self.db_replicator.clickhouse_api.execute_ddl_command(
+                        f'{query_prefix}{modify_comment_clause(comment)}'
                     )
                 else:
                     self.db_replicator.clickhouse_api.execute_ddl_command(
