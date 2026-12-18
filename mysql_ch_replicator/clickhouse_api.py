@@ -480,7 +480,16 @@ class ClickhouseApi:
         for attempt in range(ClickhouseApi.MAX_RETRIES):
             try:
                 t1 = time.time()
-                self.client.insert(table=full_table_name, data=records_to_insert, column_names=column_names)
+                self.client.insert(
+                    table=full_table_name,
+                    data=records_to_insert,
+                    column_names=column_names,
+                    # ClickHouse 26.3+ enables async_insert by default; keep
+                    # inserts synchronous so they are flushed before the
+                    # lightweight DELETE of the same batch and errors surface
+                    # on the INSERT itself.
+                    settings={'async_insert': 0},
+                )
                 t2 = time.time()
                 duration += (t2 - t1)
                 break
