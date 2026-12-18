@@ -179,6 +179,15 @@ def run_alter(statement, mysql_fields=BASE_MYSQL, ch_fields=BASE_CH):
     return replicator, ch_structure
 
 
+def test_alter_user_statement_is_ignored():
+    replicator, ch_structure = run_alter(
+        "ALTER USER 'root'@'%' IDENTIFIED WITH 'mysql_native_password' AS '*hash'",
+    )
+
+    assert replicator.clickhouse_api.queries == []
+    assert ch_structure.get_field('id').field_type == 'Int64'
+
+
 def test_alter_add_column_carries_literal_default():
     replicator, ch_structure = run_alter(
         "ALTER TABLE `t` ADD COLUMN `country` varchar(25) DEFAULT '' NOT NULL",

@@ -1216,18 +1216,27 @@ class MysqlToClickhouseConverter:
         mysql_query = self.__basic_validate_query(mysql_query)
 
         tokens = mysql_query.split()
-        if tokens[0].lower() != 'alter':
+        if not tokens or tokens[0].lower() != 'alter':
             raise Exception('wrong query')
 
-        if tokens[1].lower() != 'table':
-            raise Exception('wrong query')
+        table_token_idx = 1
+        # MySQL allows ALTER [ONLINE | OFFLINE] [IGNORE] TABLE ...
+        while (table_token_idx < len(tokens)
+               and tokens[table_token_idx].lower() in ('online', 'offline', 'ignore')):
+            table_token_idx += 1
+        if table_token_idx >= len(tokens) or tokens[table_token_idx].lower() != 'table':
+            # Non-table ALTER statements (ALTER USER, ALTER DATABASE, ALTER VIEW,
+            # ALTER EVENT, ...) have no effect on table replication.
+            logger.debug(f'ignoring non-table ALTER statement: {mysql_query}')
+            return
 
-        db_name, table_name, matches_config = self.get_db_and_table_name(tokens[2], db_name)
+        db_name, table_name, matches_config = self.get_db_and_table_name(
+            tokens[table_token_idx + 1], db_name)
 
         if not matches_config:
             return
 
-        subqueries = ' '.join(tokens[3:])
+        subqueries = ' '.join(tokens[table_token_idx + 2:])
         subqueries = split_high_level(subqueries, ',')
 
         for subquery in subqueries:
