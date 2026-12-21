@@ -66,17 +66,26 @@ class MySQLApi:
         self.mysql_settings = mysql_settings
         self.mysql_timezone = mysql_timezone
         self.autocommit = autocommit
+        self.db = None
         self.last_connect_time = 0
         self.reconnect_if_required()
 
     def close(self):
-        self.db.close()
+        if self.db is not None:
+            self.db.close()
+            self.db = None
         self.last_connect_time = 0
 
     def reconnect_if_required(self, force=False):
         curr_time = time.time()
         if curr_time - self.last_connect_time < MySQLApi.RECONNECT_INTERVAL and not force:
             return
+        if self.db is not None:
+            try:
+                self.db.close()
+            except Exception:
+                logger.warning('failed to close old MySQL connection', exc_info=True)
+            self.db = None
         conn_settings = dict(
             host=self.mysql_settings.host,
             port=self.mysql_settings.port,
