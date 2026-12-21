@@ -174,6 +174,7 @@ class DbReplicator:
             database=self.database,
             mysql_settings=config.mysql,
             mysql_timezone=config.mysql_timezone,
+            autocommit=True,
         )
         self.clickhouse_api = ClickhouseApi(
             database=self.target_database,

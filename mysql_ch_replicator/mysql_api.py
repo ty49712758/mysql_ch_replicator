@@ -61,10 +61,11 @@ def set_session_time_zone(cursor, mysql_timezone: str):
 class MySQLApi:
     RECONNECT_INTERVAL = 3 * 60
 
-    def __init__(self, database: str, mysql_settings: MysqlSettings, mysql_timezone: str = 'UTC'):
+    def __init__(self, database: str, mysql_settings: MysqlSettings, mysql_timezone: str = 'UTC', autocommit: bool = False):
         self.database = database
         self.mysql_settings = mysql_settings
         self.mysql_timezone = mysql_timezone
+        self.autocommit = autocommit
         self.last_connect_time = 0
         self.reconnect_if_required()
 
@@ -81,6 +82,7 @@ class MySQLApi:
             port=self.mysql_settings.port,
             user=self.mysql_settings.user,
             passwd=self.mysql_settings.password,
+            autocommit=self.autocommit,
         )
         # Use charset from config if available
         if hasattr(self.mysql_settings, 'charset'):
