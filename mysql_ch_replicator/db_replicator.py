@@ -40,6 +40,7 @@ class State:
         self.tables_last_record_version = {}
         self.initial_replication_table = None
         self.initial_replication_max_primary_key = None
+        self.initial_replication_ranges = {}
         self.tables_structure: dict = {}
         self.tables = []
         self.pid = None
@@ -57,6 +58,7 @@ class State:
         self.tables_last_record_version = data['tables_last_record_version']
         self.initial_replication_table = data['initial_replication_table']
         self.initial_replication_max_primary_key = data['initial_replication_max_primary_key']
+        self.initial_replication_ranges = data.get('initial_replication_ranges', {})
         self.tables_structure = data['tables_structure']
         self.tables = data['tables']
         self.pid = data.get('pid', None)
@@ -69,6 +71,7 @@ class State:
             'tables_last_record_version': self.tables_last_record_version,
             'initial_replication_table': self.initial_replication_table,
             'initial_replication_max_primary_key': self.initial_replication_max_primary_key,
+            'initial_replication_ranges': self.initial_replication_ranges,
             'tables_structure': self.tables_structure,
             'tables': self.tables,
             'pid': os.getpid(),
@@ -89,11 +92,14 @@ class State:
 class DbReplicator:
     def __init__(self, config: Settings, database: str, target_database: str = None, initial_only: bool = False, 
                  worker_id: int = None, total_workers: int = None, table: str = None, 
-                 initial_replication_test_fail_records: int = None, skip_initial_replication: bool = False):
+                 initial_replication_test_fail_records: int = None, skip_initial_replication: bool = False,
+                 worker_range_start: int = None, worker_range_end: int = None):
         self.config = config
         self.database = database
         self.worker_id = worker_id
         self.total_workers = total_workers
+        self.worker_range_start = worker_range_start
+        self.worker_range_end = worker_range_end
         self.settings_file = config.settings_file
         self.single_table = table  # Store the single table to process
         self.initial_replication_test_fail_records = initial_replication_test_fail_records  # Test flag for early exit

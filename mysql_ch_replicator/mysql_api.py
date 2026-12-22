@@ -58,6 +58,28 @@ def set_session_time_zone(cursor, mysql_timezone: str):
     cursor.execute(f"SET time_zone = '{offset_str}'")
 
 
+def build_pagination_condition(order_by_escaped, start_value):
+    """Expand (c1, ..., cn) > (v1, ..., vn) into an index-friendly condition.
+
+    MySQL 5.7 does not use a range scan for row-constructor comparisons (it
+    falls back to scanning the whole index from the beginning). Expanding the
+    comparison into OR-ed prefix-equality terms keeps the exact lexicographic
+    semantics while letting the composite index seek directly to the last
+    copied key.
+    """
+    terms = []
+    for idx, column in enumerate(order_by_escaped):
+        parts = [f'{order_by_escaped[j]} = {start_value[j]}' for j in range(idx)]
+        parts.append(f'{column} > {start_value[idx]}')
+        if len(parts) == 1:
+            terms.append(parts[0])
+        else:
+            terms.append('(' + ' AND '.join(parts) + ')')
+    if len(terms) == 1:
+        return terms[0]
+    return '(' + ' OR '.join(terms) + ')'
+
+
 class MySQLApi:
     RECONNECT_INTERVAL = 3 * 60
 
@@ -182,30 +204,44 @@ class MySQLApi:
         create_statement = res[0][1].strip()
         return create_statement
 
-    def get_records(self, table_name, order_by, limit, start_value=None, worker_id=None, total_workers=None):
+    def get_column_min_max(self, table_name, column_name):
+        self.reconnect_if_required()
+        self.cursor.execute(
+            f'SELECT MIN(`{column_name}`), MAX(`{column_name}`) FROM `{table_name}`'
+        )
+        res = self.cursor.fetchone()
+        return res[0], res[1]
+
+    def get_records(self, table_name, order_by, limit, start_value=None, worker_id=None, total_workers=None,
+                    range_start=None, range_end=None):
         self.reconnect_if_required()
 
         # Escape column names with backticks to avoid issues with reserved keywords like "key"
         order_by_escaped = [f'`{col}`' for col in order_by]
         order_by_str = ','.join(order_by_escaped)
 
-        where = ''
+        where_clauses = []
         if start_value is not None:
             # Build the start_value condition for pagination
-            start_value_str = ','.join(map(str, start_value))
-            where = f'WHERE ({order_by_str}) > ({start_value_str}) '
+            where_clauses.append(build_pagination_condition(order_by_escaped, [str(v) for v in start_value]))
 
-        # Add partitioning filter for parallel processing (e.g., sharded crawling)
-        if worker_id is not None and total_workers is not None and total_workers > 1:
-            # Escape column names in COALESCE expressions
+        if range_start is not None:
+            # Range-partitioned parallel crawling: each worker owns a
+            # contiguous slice of the leading key, so the composite index is
+            # scanned as a plain range instead of evaluating a hash per row.
+            range_key = order_by_escaped[0]
+            where_clauses.append(f'{range_key} >= {range_start}')
+            if range_end is not None:
+                where_clauses.append(f'{range_key} < {range_end}')
+        elif worker_id is not None and total_workers is not None and total_workers > 1:
+            # Fallback hash partitioning for keys that cannot be range-split
             coalesce_expressions = [f"COALESCE(`{key}`, '')" for key in order_by]
             concat_keys = f"CONCAT_WS('|', {', '.join(coalesce_expressions)})"
-            hash_condition = f"CRC32({concat_keys}) % {total_workers} = {worker_id}"
+            where_clauses.append(f"CRC32({concat_keys}) % {total_workers} = {worker_id}")
 
-            if where:
-                where += f'AND {hash_condition} '
-            else:
-                where = f'WHERE {hash_condition} '
+        where = ''
+        if where_clauses:
+            where = 'WHERE ' + ' AND '.join(where_clauses) + ' '
 
         # Construct final query
         query = f'SELECT * FROM `{table_name}` {where}ORDER BY {order_by_str} LIMIT {limit}'

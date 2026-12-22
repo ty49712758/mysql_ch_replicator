@@ -58,6 +58,23 @@ def align_records_to_structure(column_names, records, table_structure: TableStru
     return aligned_records, missing_fields, extra_fields
 
 
+def split_int_range(min_value, max_value, total_workers):
+    """Split [min_value, max_value] into disjoint per-worker key ranges.
+
+    Each range is (start, end): start is inclusive and end is exclusive, except
+    for the last worker whose end is None so rows inserted above the original
+    maximum are still covered.
+    """
+    span = max_value - min_value + 1
+    step = (span + total_workers - 1) // total_workers
+    ranges = []
+    for worker_id in range(total_workers):
+        start = min_value + worker_id * step
+        end = None if worker_id == total_workers - 1 else min_value + (worker_id + 1) * step
+        ranges.append((start, end))
+    return ranges
+
+
 class DbReplicatorInitial:
     
     SAVE_STATE_INTERVAL = 10
@@ -268,6 +285,8 @@ class DbReplicatorInitial:
                     start_value=query_start_values,
                     worker_id=self.replicator.worker_id,
                     total_workers=self.replicator.total_workers,
+                    range_start=self.replicator.worker_range_start,
+                    range_end=self.replicator.worker_range_end,
                 )
             except mysql.connector.errors.ProgrammingError as e:
                 # A table that was dropped or renamed while it was being copied
@@ -482,12 +501,96 @@ class DbReplicatorInitial:
                 
         return True
 
+    def get_worker_table_ranges(self, table_name):
+        """Return per-worker (start, end) ranges for a table, or None to fall back to hash sharding.
+
+        The ranges are persisted in the main state file so a resumed initial
+        replication keeps the same boundaries; otherwise rows around shifted
+        boundaries could be skipped or copied twice.
+        """
+        total_workers = self.replicator.config.initial_replication_threads
+        saved = self.replicator.state.initial_replication_ranges.get(table_name)
+        if saved and saved.get('total_workers') == total_workers:
+            return [tuple(bounds) for bounds in saved['ranges']]
+
+        ranges = self.compute_worker_table_ranges(table_name, total_workers)
+        if ranges is None:
+            self.replicator.state.initial_replication_ranges.pop(table_name, None)
+            return None
+
+        self.replicator.state.initial_replication_ranges[table_name] = {
+            'total_workers': total_workers,
+            'ranges': [list(bounds) for bounds in ranges],
+        }
+        return ranges
+
+    def compute_worker_table_ranges(self, table_name, total_workers):
+        structure = self.replicator.state.tables_structure.get(table_name)
+        if not structure:
+            return None
+        _, clickhouse_table_structure = structure
+        primary_keys = clickhouse_table_structure.primary_keys
+        if not primary_keys:
+            return None
+
+        leading_key = primary_keys[0]
+        min_value, max_value = self.replicator.mysql_api.get_column_min_max(table_name, leading_key)
+        if isinstance(min_value, bool) or isinstance(max_value, bool):
+            return None
+        if not isinstance(min_value, int) or not isinstance(max_value, int) or max_value < min_value:
+            return None
+
+        ranges = split_int_range(min_value, max_value, total_workers)
+        logger.info(
+            f'using range partitioning for table {table_name} on {leading_key}: '
+            f'min={min_value}, max={max_value}, ranges={ranges}'
+        )
+        return ranges
+
+    def remove_worker_state_files(self, table_name):
+        """Drop stale worker checkpoints left by the old hash-based sharding.
+
+        Worker checkpoints store max keys produced by the previous hash filter;
+        resuming them under range partitioning could skip rows, so when ranges
+        are computed for the first time the table is copied again from scratch.
+        """
+        total_workers = self.replicator.config.initial_replication_threads
+        table_identifier = hashlib.sha256(table_name.encode('utf-8')).hexdigest()[:16]
+        data_dir = os.path.join(
+            self.replicator.config.binlog_replicator.data_dir,
+            self.replicator.database,
+        )
+        removed = []
+        for worker_id in range(total_workers):
+            path = os.path.join(
+                data_dir,
+                f'state_worker_{worker_id}_of_{total_workers}_{table_identifier}.pckl',
+            )
+            if os.path.exists(path):
+                os.remove(path)
+                removed.append(path)
+        if removed:
+            logger.warning(
+                f'removed {len(removed)} stale worker state file(s) for table {table_name} '
+                f'because range partitioning was just enabled - the table will be copied from scratch'
+            )
+
     def perform_initial_replication_table_parallel(self, table_name):
         """
         Execute initial replication for a table using multiple parallel worker processes.
         Each worker will handle a portion of the table based on its worker_id and total_workers.
         """
         logger.info(f"Starting parallel replication for table {table_name} with {self.replicator.config.initial_replication_threads} workers")
+
+        saved_ranges = self.replicator.state.initial_replication_ranges.get(table_name)
+        ranges_were_saved = (
+            saved_ranges is not None
+            and saved_ranges.get('total_workers') == self.replicator.config.initial_replication_threads
+        )
+        worker_ranges = self.get_worker_table_ranges(table_name)
+        if worker_ranges is not None and not ranges_were_saved:
+            self.remove_worker_state_files(table_name)
+            self.replicator.state.save()
 
         # Create and launch worker processes
         processes = []
@@ -504,6 +607,11 @@ class DbReplicatorInitial:
                 "--target_db", self.replicator.target_database_tmp,
                 "--initial_only=True",
             ]
+            if worker_ranges is not None:
+                range_start, range_end = worker_ranges[worker_id]
+                cmd.extend(["--range_start", str(range_start)])
+                if range_end is not None:
+                    cmd.extend(["--range_end", str(range_end)])
                 
             logger.info(f"Launching worker {worker_id}: {' '.join(cmd)}")
             process = subprocess.Popen(cmd)
@@ -545,6 +653,8 @@ class DbReplicatorInitial:
         # Consolidate record versions from all worker states
         logger.info(f"Consolidating record versions from worker states for table {table_name}")
         self.consolidate_worker_record_versions(table_name)
+        if self.replicator.state.initial_replication_ranges.pop(table_name, None) is not None:
+            self.replicator.state.save()
         
     def consolidate_worker_record_versions(self, table_name):
         """

@@ -110,6 +110,8 @@ def run_db_replicator(args, config: Settings):
         table=args.table,
         initial_replication_test_fail_records=getattr(args, 'initial_replication_test_fail_records', None),
         skip_initial_replication=args.skip_initial_replication,
+        worker_range_start=getattr(args, 'range_start', None),
+        worker_range_end=getattr(args, 'range_end', None),
     )
     db_replicator.run()
 
@@ -179,6 +181,14 @@ def main():
     parser.add_argument(
         "--table", type=str, default=None,
         help="Specific table to process (used with --worker_id for parallel processing of a single table)",
+    )
+    parser.add_argument(
+        "--range_start", type=int, default=None,
+        help="Start of the leading-key range for a parallel initial replication worker (inclusive)",
+    )
+    parser.add_argument(
+        "--range_end", type=int, default=None,
+        help="End of the leading-key range for a parallel initial replication worker (exclusive)",
     )
     parser.add_argument(
         "--initial-replication-test-fail-records", type=int, default=None,
